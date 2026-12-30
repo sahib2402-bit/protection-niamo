@@ -83,10 +83,14 @@ object VmVirtualizationEngine {
         val containerBytes: ByteArray,
         val containerSha256: String,
         val selfTestPassed: Boolean,
-        val sampleMethods: List<VmCompiledMethod>
+        val sampleMethods: List<VmCompiledMethod>,
+        val opaqueBlocksAdded: Int = 0
     )
 
-    fun compileEligibleMethods(methods: List<DexDeepAnalyzer.ParsedMethod>): VmBuildResult {
+    fun compileEligibleMethods(
+        methods: List<DexDeepAnalyzer.ParsedMethod>,
+        enableControlFlowObfuscation: Boolean = false
+    ): VmBuildResult {
         val rng = SecureRandom()
         val seedBytes = ByteArray(16).also { rng.nextBytes(it) }
         val xorKey = (rng.nextInt(254) + 1) and 0xFF
@@ -104,6 +108,7 @@ object VmVirtualizationEngine {
 
         val compiled = mutableListOf<VmCompiledMethod>()
         val skippedReasons = mutableMapOf<String, Int>()
+        var opaqueBlocksAdded = 0
         fun skip(reason: String) {
             skippedReasons[reason] = (skippedReasons[reason] ?: 0) + 1
         }
@@ -117,18 +122,25 @@ object VmVirtualizationEngine {
                 m.codeUnits.isEmpty() -> skip("No bytecode or exceeds 256 code-unit cap")
                 compiled.size >= MAX_VM_METHODS -> skip("Per-build VM cap reached ($MAX_VM_METHODS)")
                 else -> {
-                    val ir = translateDalvikToVm(m.codeUnits)
-                    if (ir == null) {
+                    val rawIr = translateDalvikToVm(m.codeUnits)
+                    if (rawIr == null) {
                         skip("Uses unsupported invoke/object/field Dalvik opcodes")
                     } else {
-                        val valid = validateVmProgram(ir, m.registersSize)
+                        val effectiveRegs = maxOf(m.registersSize, 4)
+                        val ir = if (enableControlFlowObfuscation && rawIr.size >= 2) {
+                            opaqueBlocksAdded++
+                            injectOpaquePredicate(rawIr, effectiveRegs)
+                        } else {
+                            rawIr
+                        }
+                        val valid = validateVmProgram(ir, effectiveRegs + if (enableControlFlowObfuscation) 1 else 0)
                         val irBytes = encodeIrUnencrypted(ir)
                         compiled.add(
                             VmCompiledMethod(
                                 classDescriptor = m.classDescriptor,
                                 methodName = m.methodName,
                                 protoDescriptor = m.protoDescriptor,
-                                registersCount = maxOf(m.registersSize, 4),
+                                registersCount = effectiveRegs + if (enableControlFlowObfuscation) 1 else 0,
                                 insCount = m.insSize,
                                 instructions = ir,
                                 originalCodeSha256 = m.codeSha256,
@@ -155,8 +167,30 @@ object VmVirtualizationEngine {
             containerBytes = container,
             containerSha256 = CryptoUtils.sha256(container),
             selfTestPassed = selfTestOk,
-            sampleMethods = compiled.take(12)
+            sampleMethods = compiled.take(12),
+            opaqueBlocksAdded = opaqueBlocksAdded
         )
+    }
+
+    /**
+     * Inserts a semantic-preserving opaque predicate preamble at index 0
+     * using a fresh scratch register `scratch = regsCount`, shifting all
+     * original branch targets by +3 so execution semantics are preserved.
+     */
+    private fun injectOpaquePredicate(original: List<VmInstruction>, scratchReg: Int): List<VmInstruction> {
+        val branchOps = setOf(
+            VmOp.JMP, VmOp.JZ, VmOp.JNZ, VmOp.JEQ,
+            VmOp.JNE, VmOp.JLT, VmOp.JGE, VmOp.JGT, VmOp.JLE
+        )
+        val prefix = listOf(
+            VmInstruction(VmOp.CONST, a = scratchReg, imm = 0),
+            VmInstruction(VmOp.JZ, a = scratchReg, imm = 3),
+            VmInstruction(VmOp.NOP)
+        )
+        val shifted = original.map { ins ->
+            if (ins.op in branchOps) ins.copy(imm = ins.imm + prefix.size) else ins
+        }
+        return prefix + shifted
     }
 
     /**

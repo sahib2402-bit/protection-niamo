@@ -39,6 +39,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.engine.CryptoUtils
 import com.example.model.GuardStatus
+import com.example.model.IntegrityLockState
 import com.example.model.ProtectionCoverageSummary
 import com.example.model.TamperVerificationReport
 import com.example.ui.theme.AmberContainer
@@ -86,14 +87,14 @@ fun ProtectionCoverageCard(
                     color = Color.White
                 )
                 Text(
-                    text = "Measured directly from parsed DEX & defense artifacts",
+                    text = "Preset: ${coverage.activePresetName} • Measured from parsed DEX & artifacts",
                     style = MaterialTheme.typography.bodySmall,
                     color = CoolSlate
                 )
             }
             if (coverage.buildFingerprint != null) {
                 StatusPill(
-                    text = "10 GUARDS",
+                    text = coverage.activePresetName,
                     textColor = ElectricIris,
                     backgroundColor = DeepViolet.copy(alpha = 0.25f)
                 )
@@ -142,7 +143,7 @@ fun ProtectionCoverageCard(
                 modifier = Modifier.weight(1f)
             )
             MiniStatBox(
-                label = "AES Strings",
+                label = "Protected Str",
                 value = "${coverage.encryptedStringsCount}",
                 accent = EmeraldVerified,
                 modifier = Modifier.weight(1f)
@@ -151,6 +152,9 @@ fun ProtectionCoverageCard(
 
         Spacer(Modifier.height(12.dp))
         MonoValueRow("Method Refs", "${coverage.totalMethods}")
+        MonoValueRow("String Cipher", "${coverage.stringAlgorithm} (${coverage.excludedStringsCount} excluded)", valueColor = EmeraldVerified)
+        MonoValueRow("Metadata Stripped", "${coverage.metadataFilesStripped} files")
+        MonoValueRow("CF Opaque Blocks", "${coverage.controlFlowOpaqueBlocksAdded} IR guards")
         MonoValueRow(
             "VM Self-Test",
             if (coverage.vmCompiledMethods == 0 && !coverage.vmSelfTestPassed) "Skipped" else if (coverage.vmSelfTestPassed) "PASS (${coverage.vmValidatedMethods} validated)" else "WARN",
@@ -323,3 +327,101 @@ fun TamperVerificationDialog(
         }
     )
 }
+
+@Composable
+fun IntegrityLockOverlayDialog(
+    lockState: IntegrityLockState,
+    safeCloseEnabled: Boolean,
+    onViewReports: () -> Unit,
+    onUnlockSafeMode: () -> Unit,
+    onCloseSafely: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onUnlockSafeMode,
+        icon = {
+            Icon(
+                imageVector = Icons.Filled.Warning,
+                contentDescription = "Integrity verification failed",
+                tint = CrimsonAlert,
+                modifier = Modifier.size(32.dp)
+            )
+        },
+        title = {
+            Text(
+                text = "Integrity Check Failed — Safe Lock Active",
+                color = CrimsonAlert
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 320.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = lockState.summaryMessage.ifBlank {
+                        "Tampering or unexpected modifications were detected. Protected operations are paused without deleting original APKs or user data."
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Color.White
+                )
+                if (lockState.appName.isNotBlank() || lockState.buildId.isNotBlank()) {
+                    Text(
+                        text = "Target: ${lockState.appName.ifBlank { "APK" }} • Build ID: ${lockState.buildId}",
+                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                        color = ElectricIris
+                    )
+                }
+                if (lockState.failedGuards.isNotEmpty()) {
+                    Spacer(Modifier.height(2.dp))
+                    Text("Failed Guards:", style = MaterialTheme.typography.labelLarge, color = AmberWarning)
+                    lockState.failedGuards.forEach { guardName ->
+                        Text(
+                            text = "• $guardName",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = CoolSlate
+                        )
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "Non-destructive response: this event was recorded locally in Security Reports. No original APKs or stored data were removed.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = CoolSlate
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onViewReports,
+                colors = ButtonDefaults.buttonColors(containerColor = DeepViolet),
+                modifier = Modifier.testTag("integrity_lock_view_reports_button")
+            ) {
+                Text("View Report")
+            }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (safeCloseEnabled) {
+                    OutlinedButton(
+                        onClick = onCloseSafely,
+                        border = BorderStroke(1.dp, CrimsonAlert.copy(alpha = 0.7f)),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = CrimsonAlert),
+                        modifier = Modifier.testTag("integrity_lock_close_app_button")
+                    ) {
+                        Text("Close App")
+                    }
+                }
+                OutlinedButton(
+                    onClick = onUnlockSafeMode,
+                    modifier = Modifier.testTag("integrity_lock_unlock_button")
+                ) {
+                    Text("Reset Lock")
+                }
+            }
+        }
+    )
+}
+

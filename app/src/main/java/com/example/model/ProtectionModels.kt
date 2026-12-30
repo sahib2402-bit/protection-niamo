@@ -288,6 +288,11 @@ data class ProtectionCoverageSummary(
     val debugClassesFound: Int,
     val debugMethodsFound: Int,
     val encryptedStringsCount: Int,
+    val excludedStringsCount: Int = 0,
+    val metadataFilesStripped: Int = 0,
+    val controlFlowOpaqueBlocksAdded: Int = 0,
+    val stringAlgorithm: String = "AES-256-GCM",
+    val activePresetName: String = "ADVANCED",
     val canConsolidateDex: Boolean,
     val consolidationReason: String,
     val skippedBreakdown: Map<String, Int>,
@@ -295,6 +300,187 @@ data class ProtectionCoverageSummary(
     val dex2cBundlePath: String?,
     val vmContainerPath: String?,
     val obfMapPath: String?
+)
+
+enum class StringProtectionMode(val displayName: String, val description: String) {
+    STANDARD("Standard", "Salted XOR + Base64 + HMAC-SHA256 tag (fast, UTF-8 safe)"),
+    ADVANCED("Advanced", "AES-256-GCM authenticated encryption (256-bit key, 96-bit IV)"),
+    SELECTIVE("Selective", "AES-256-GCM applied only to URLs, tokens & config strings")
+}
+
+enum class ProtectionPreset(
+    val displayName: String,
+    val badge: String,
+    val subtitle: String
+) {
+    BASIC(
+        displayName = "Basic",
+        badge = "Fast",
+        subtitle = "Class rename map, debug info audit, standard string vault, DEX & signing cert checks"
+    ),
+    ADVANCED(
+        displayName = "Advanced",
+        badge = "Recommended",
+        subtitle = "Class/method/field map, metadata reduction, AES-256-GCM strings, VM IR & resource guards"
+    ),
+    PRO(
+        displayName = "Pro",
+        badge = "Strong",
+        subtitle = "Package repackaging rules, DEX2C C11/JNI export, native lib & runtime guards, tamper response"
+    ),
+    EXTREME(
+        displayName = "Extreme",
+        badge = "Max Offline",
+        subtitle = "All 10 obfuscation controls, control-flow opaque predicates in VM/C IR, HMAC seal & strict lock"
+    );
+
+    fun toProfile(): ProtectionProfile = when (this) {
+        BASIC -> ProtectionProfile.STANDARD
+        ADVANCED -> ProtectionProfile.ADVANCED
+        PRO -> ProtectionProfile.ADVANCED
+        EXTREME -> ProtectionProfile.MAXIMUM
+    }
+
+    fun toDefaultOptions(currentExclusions: String = "", currentClassExclusions: String = ""): ProtectionOptions = when (this) {
+        BASIC -> ProtectionOptions(
+            preset = BASIC,
+            enableCodeObfuscation = true,
+            enableStringProtection = true,
+            enableDexIntegrity = true,
+            enableResourceIntegrity = false,
+            enableSigningCertVerification = true,
+            enableNativeLibIntegrity = false,
+            enableRuntimeIntegrity = false,
+            enableTamperResponse = false,
+            safeCloseOnTamper = false,
+            obfuscateClasses = true,
+            obfuscateMethods = false,
+            obfuscateFields = false,
+            obfuscatePackages = false,
+            controlFlowObfuscation = false,
+            removeDebugInfo = true,
+            metadataReduction = false,
+            stringLiteralProtection = true,
+            resourceNameObfuscation = false,
+            reflectionCompatibility = true,
+            stringProtectionMode = StringProtectionMode.STANDARD,
+            stringExclusionsCsv = currentExclusions,
+            classExclusionsCsv = currentClassExclusions
+        )
+        ADVANCED -> ProtectionOptions(
+            preset = ADVANCED,
+            enableCodeObfuscation = true,
+            enableStringProtection = true,
+            enableDexIntegrity = true,
+            enableResourceIntegrity = true,
+            enableSigningCertVerification = true,
+            enableNativeLibIntegrity = true,
+            enableRuntimeIntegrity = false,
+            enableTamperResponse = true,
+            safeCloseOnTamper = false,
+            obfuscateClasses = true,
+            obfuscateMethods = true,
+            obfuscateFields = true,
+            obfuscatePackages = false,
+            controlFlowObfuscation = false,
+            removeDebugInfo = true,
+            metadataReduction = true,
+            stringLiteralProtection = true,
+            resourceNameObfuscation = false,
+            reflectionCompatibility = true,
+            stringProtectionMode = StringProtectionMode.ADVANCED,
+            stringExclusionsCsv = currentExclusions,
+            classExclusionsCsv = currentClassExclusions
+        )
+        PRO -> ProtectionOptions(
+            preset = PRO,
+            enableCodeObfuscation = true,
+            enableStringProtection = true,
+            enableDexIntegrity = true,
+            enableResourceIntegrity = true,
+            enableSigningCertVerification = true,
+            enableNativeLibIntegrity = true,
+            enableRuntimeIntegrity = true,
+            enableTamperResponse = true,
+            safeCloseOnTamper = false,
+            obfuscateClasses = true,
+            obfuscateMethods = true,
+            obfuscateFields = true,
+            obfuscatePackages = true,
+            controlFlowObfuscation = false,
+            removeDebugInfo = true,
+            metadataReduction = true,
+            stringLiteralProtection = true,
+            resourceNameObfuscation = true,
+            reflectionCompatibility = true,
+            stringProtectionMode = StringProtectionMode.ADVANCED,
+            stringExclusionsCsv = currentExclusions,
+            classExclusionsCsv = currentClassExclusions
+        )
+        EXTREME -> ProtectionOptions(
+            preset = EXTREME,
+            enableCodeObfuscation = true,
+            enableStringProtection = true,
+            enableDexIntegrity = true,
+            enableResourceIntegrity = true,
+            enableSigningCertVerification = true,
+            enableNativeLibIntegrity = true,
+            enableRuntimeIntegrity = true,
+            enableTamperResponse = true,
+            safeCloseOnTamper = false,
+            obfuscateClasses = true,
+            obfuscateMethods = true,
+            obfuscateFields = true,
+            obfuscatePackages = true,
+            controlFlowObfuscation = true,
+            removeDebugInfo = true,
+            metadataReduction = true,
+            stringLiteralProtection = true,
+            resourceNameObfuscation = true,
+            reflectionCompatibility = true,
+            stringProtectionMode = StringProtectionMode.ADVANCED,
+            stringExclusionsCsv = currentExclusions,
+            classExclusionsCsv = currentClassExclusions
+        )
+    }
+}
+
+data class ProtectionOptions(
+    val preset: ProtectionPreset = ProtectionPreset.ADVANCED,
+    // Module 6 Top-Level Feature Switches
+    val enableCodeObfuscation: Boolean = true,
+    val enableStringProtection: Boolean = true,
+    val enableDexIntegrity: Boolean = true,
+    val enableResourceIntegrity: Boolean = true,
+    val enableSigningCertVerification: Boolean = true,
+    val enableNativeLibIntegrity: Boolean = true,
+    val enableRuntimeIntegrity: Boolean = true,
+    val enableTamperResponse: Boolean = true,
+    val safeCloseOnTamper: Boolean = false,
+    // Module 1 Granular Obfuscation Controls (1-10)
+    val obfuscateClasses: Boolean = true,
+    val obfuscateMethods: Boolean = true,
+    val obfuscateFields: Boolean = true,
+    val obfuscatePackages: Boolean = false,
+    val controlFlowObfuscation: Boolean = false,
+    val removeDebugInfo: Boolean = true,
+    val metadataReduction: Boolean = true,
+    val stringLiteralProtection: Boolean = true,
+    val resourceNameObfuscation: Boolean = false,
+    val reflectionCompatibility: Boolean = true,
+    // Module 2 String Protection Controls
+    val stringProtectionMode: StringProtectionMode = StringProtectionMode.ADVANCED,
+    val stringExclusionsCsv: String = "",
+    val classExclusionsCsv: String = ""
+)
+
+data class IntegrityLockState(
+    val isLocked: Boolean = false,
+    val buildId: String = "",
+    val appName: String = "",
+    val summaryMessage: String = "",
+    val failedGuards: List<String> = emptyList(),
+    val detectedAtMillis: Long = 0L
 )
 
 data class KeystoreProfile(
@@ -322,5 +508,6 @@ data class AppSettingsState(
     val outputTreeUri: String? = null,
     val outputTreeDisplayName: String? = null,
     val activeKeystoreId: Long? = null,
-    val lastImportUri: String? = null
+    val lastImportUri: String? = null,
+    val protectionOptions: ProtectionOptions = ProtectionOptions()
 )

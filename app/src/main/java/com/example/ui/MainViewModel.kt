@@ -19,11 +19,14 @@ import com.example.model.BuildFingerprint
 import com.example.model.DefenseGuardResult
 import com.example.model.GuardStatus
 import com.example.model.InstalledAppInfo
+import com.example.model.IntegrityLockState
 import com.example.model.KeystoreProfile
 import com.example.model.ModuleStatus
 import com.example.model.NavDestination
 import com.example.model.ProcessingMode
 import com.example.model.ProtectionBuildResult
+import com.example.model.ProtectionOptions
+import com.example.model.ProtectionPreset
 import com.example.model.ProtectionProfile
 import com.example.model.ProtectionProgress
 import com.example.model.TamperVerificationReport
@@ -56,7 +59,8 @@ data class MainUiState(
     val selfRuntimeGuards: List<DefenseGuardResult> = emptyList(),
     val latestTamperReport: TamperVerificationReport? = null,
     val isVerifyingTamper: Boolean = false,
-    val pendingTamperBaseline: BuildFingerprint? = null
+    val pendingTamperBaseline: BuildFingerprint? = null,
+    val integrityLockState: IntegrityLockState = IntegrityLockState()
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -373,6 +377,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startProtection() {
+        if (_uiState.value.integrityLockState.isLocked) {
+            _uiState.update {
+                it.copy(errorDialogMessage = "Protected operations are locked due to a failed integrity verification. Review the diagnostic report or reset safe mode first.")
+            }
+            return
+        }
         val analysis = _uiState.value.activeAnalysis ?: run {
             _uiState.update { it.copy(errorDialogMessage = "Please import or select an APK first.") }
             return
@@ -683,6 +693,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun selectPreset(preset: ProtectionPreset) {
+        viewModelScope.launch {
+            val current = settings.value.protectionOptions
+            val updated = preset.toDefaultOptions(
+                currentExclusions = current.stringExclusionsCsv,
+                currentClassExclusions = current.classExclusionsCsv
+            )
+            settingsRepo.updateProtectionOptions(updated)
+            _uiState.update {
+                it.copy(
+                    selectedProfile = preset.toProfile(),
+                    statusBannerMessage = "Activated ${preset.displayName} preset (real options updated)."
+                )
+            }
+        }
+    }
+
+    fun updateProtectionOptions(options: ProtectionOptions) {
+        viewModelScope.launch {
+            settingsRepo.updateProtectionOptions(options)
+        }
+    }
+
+    fun unlockIntegrityLock() {
+        _uiState.update {
+            it.copy(
+                integrityLockState = IntegrityLockState(),
+                statusBannerMessage = "Integrity lock cleared (no user data or APKs were deleted)."
+            )
+        }
+    }
+
     fun verifyLatestBuildIntegrity() {
         val built = _uiState.value.latestBuildResult ?: return
         val fp = built.coverage?.buildFingerprint ?: run {
@@ -696,7 +738,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
             _uiState.update { it.copy(isVerifyingTamper = true) }
-            val report = antiTamperEngine.verifyApkAgainstBaseline(target, fp)
+            val report = antiTamperEngine.verifyApkAgainstBaseline(
+                targetApk = target,
+                baseline = fp,
+                options = settings.value.protectionOptions
+            )
             handleTamperReport(fp.appName, report)
         }
     }
@@ -716,7 +762,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
             _uiState.update { it.copy(isVerifyingTamper = true) }
-            val report = antiTamperEngine.verifyApkAgainstBaseline(target, baselineEntity.toModel())
+            val report = antiTamperEngine.verifyApkAgainstBaseline(
+                targetApk = target,
+                baseline = baselineEntity.toModel(),
+                options = settings.value.protectionOptions
+            )
             handleTamperReport(record.appName, report)
         }
     }
@@ -741,7 +791,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
             try {
-                val report = antiTamperEngine.verifyApkAgainstBaseline(tempFile, baseline)
+                val report = antiTamperEngine.verifyApkAgainstBaseline(
+                    targetApk = tempFile,
+                    baseline = baseline,
+                    options = settings.value.protectionOptions
+                )
                 handleTamperReport(baseline.appName, report)
             } finally {
                 runCatching { tempFile.delete() }
@@ -750,16 +804,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun handleTamperReport(appName: String, report: TamperVerificationReport) {
+        val failedList = report.guards
+            .filter { it.status == GuardStatus.TAMPERED }
+            .map { it.name }
+        val tamperResponseActive = settings.value.protectionOptions.enableTamperResponse
+
         if (!report.isOverallIntact) {
-            val failedNames = report.guards
-                .filter { it.status == GuardStatus.TAMPERED }
-                .joinToString(", ") { it.name }
             offlineRepo.saveSecurityEvent(
                 SecurityEventEntity(
                     buildId = report.buildId,
                     appName = appName,
                     packageName = report.packageName,
-                    failedGuards = failedNames,
+                    failedGuards = failedList.joinToString(", "),
                     summaryMessage = report.summaryMessage,
                     severity = "CRITICAL",
                     createdAtMillis = report.checkedAtMillis
@@ -770,6 +826,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 isVerifyingTamper = false,
                 latestTamperReport = report,
+                integrityLockState = if (!report.isOverallIntact && tamperResponseActive) {
+                    IntegrityLockState(
+                        isLocked = true,
+                        buildId = report.buildId,
+                        appName = appName,
+                        summaryMessage = report.summaryMessage,
+                        failedGuards = failedList,
+                        detectedAtMillis = report.checkedAtMillis
+                    )
+                } else {
+                    it.integrityLockState
+                },
                 statusBannerMessage = report.summaryMessage
             )
         }

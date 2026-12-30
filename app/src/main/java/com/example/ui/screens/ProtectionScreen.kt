@@ -59,6 +59,8 @@ import com.example.model.ApkAnalysisReport
 import com.example.model.KeystoreProfile
 import com.example.model.ModuleStatus
 import com.example.model.ProtectionBuildResult
+import com.example.model.ProtectionOptions
+import com.example.model.ProtectionPreset
 import com.example.model.ProtectionProfile
 import com.example.model.ProtectionProgress
 import com.example.ui.components.CyberCard
@@ -104,6 +106,9 @@ fun ProtectionScreen(
     onViewReport: (Long) -> Unit,
     isVerifyingTamper: Boolean = false,
     onVerifyBuildIntegrity: () -> Unit = {},
+    activeOptions: ProtectionOptions = ProtectionOptions(),
+    onSelectPreset: (ProtectionPreset) -> Unit = {},
+    onCustomizeOptions: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     LazyColumn(
@@ -303,40 +308,54 @@ fun ProtectionScreen(
             }
         }
 
-        // Protection Profile Selector & START ENCRYPTION CTA
+        // Protection Preset Selector & START ENCRYPTION CTA
         item {
             CyberCard {
-                SectionHeader(
-                    title = "Protection Profile",
-                    subtitle = "Active keystore: ${activeKeystore?.displayName ?: "Local RSA-2048"}"
-                )
-                Spacer(Modifier.height(12.dp))
-                if (isWideScreen) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        ProtectionProfile.entries.forEach { profile ->
-                            ProfileOptionCard(
-                                profile = profile,
-                                selected = profile == selectedProfile,
-                                onClick = { onSelectProfile(profile) },
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Protection Preset", style = MaterialTheme.typography.titleLarge, color = Color.White)
+                        Text(
+                            text = "Keystore: ${activeKeystore?.displayName ?: "Local RSA-2048"} • Cipher: ${activeOptions.stringProtectionMode.displayName}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = CoolSlate
+                        )
                     }
-                } else {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        ProtectionProfile.entries.forEach { profile ->
-                            ProfileOptionCard(
-                                profile = profile,
-                                selected = profile == selectedProfile,
-                                onClick = { onSelectProfile(profile) }
-                            )
+                    OutlinedButton(
+                        onClick = onCustomizeOptions,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("protect_customize_options_button")
+                    ) {
+                        Text("Options")
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ProtectionPreset.entries.chunked(if (isWideScreen) 2 else 1).forEach { rowPresets ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            rowPresets.forEach { preset ->
+                                PresetOptionCard(
+                                    preset = preset,
+                                    selected = preset == activeOptions.preset,
+                                    onClick = { onSelectPreset(preset) },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
                         }
                     }
                 }
 
                 Spacer(Modifier.height(14.dp))
                 InfoBanner(
-                    text = "Deep Multi-DEX parsing & 10-Guard fingerprinting run on every profile. ADVANCED & MAXIMUM add VM (.nvm) IR compilation, DEX2C C11/JNI source export (NDK required for .so), R8 obfuscation mapping & AES-256-GCM string vault.",
+                    text = "Active: ${activeOptions.preset.displayName} • Strings: ${if (activeOptions.enableStringProtection) activeOptions.stringProtectionMode.displayName else "OFF"} • Metadata Reduction: ${if (activeOptions.metadataReduction) "ON" else "OFF"} • CF IR: ${if (activeOptions.controlFlowObfuscation) "ON" else "OFF"}. Host tools required for binary R8, AndResGuard & NDK .so builds.",
                     accent = ElectricIris,
                     icon = Icons.Outlined.Security
                 )
@@ -356,7 +375,7 @@ fun ProtectionScreen(
                     Icon(Icons.Filled.Lock, contentDescription = null, modifier = Modifier.size(20.dp))
                     Spacer(Modifier.width(10.dp))
                     Text(
-                        text = "START ENCRYPTION  (${selectedProfile.displayName})",
+                        text = "START PROTECTION  (${activeOptions.preset.displayName.uppercase()})",
                         style = MaterialTheme.typography.labelLarge
                     )
                 }
@@ -409,8 +428,8 @@ fun ProtectionScreen(
 }
 
 @Composable
-private fun ProfileOptionCard(
-    profile: ProtectionProfile,
+private fun PresetOptionCard(
+    preset: ProtectionPreset,
     selected: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
@@ -420,7 +439,7 @@ private fun ProfileOptionCard(
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
             .clickable(onClick = onClick)
-            .testTag("profile_${profile.name.lowercase()}"),
+            .testTag("preset_${preset.name.lowercase()}"),
         shape = RoundedCornerShape(14.dp),
         color = if (selected) VividVioletContainer.copy(alpha = 0.6f) else ObsidianBlack.copy(alpha = 0.6f),
         border = BorderStroke(
@@ -435,19 +454,19 @@ private fun ProfileOptionCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = profile.displayName,
+                    text = preset.displayName,
                     style = MaterialTheme.typography.titleSmall,
                     color = if (selected) Color.White else CoolSlate
                 )
                 StatusPill(
-                    text = profile.badge,
+                    text = preset.badge,
                     textColor = if (selected) ElectricIris else CoolSlate,
                     backgroundColor = if (selected) DeepViolet.copy(alpha = 0.25f) else ElevatedCardHigh
                 )
             }
             Spacer(Modifier.height(6.dp))
             Text(
-                text = profile.subtitle,
+                text = preset.subtitle,
                 style = MaterialTheme.typography.bodySmall,
                 color = CoolSlate,
                 maxLines = 3,

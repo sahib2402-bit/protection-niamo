@@ -9,6 +9,7 @@ import com.example.model.ApkAnalysisReport
 import com.example.model.BuildFingerprint
 import com.example.model.DefenseGuardResult
 import com.example.model.GuardStatus
+import com.example.model.ProtectionOptions
 import com.example.model.TamperVerificationReport
 import java.io.File
 import java.security.MessageDigest
@@ -88,9 +89,47 @@ class AntiTamperEngine(
      */
     suspend fun verifyApkAgainstBaseline(
         targetApk: File,
-        baseline: BuildFingerprint
+        baseline: BuildFingerprint,
+        options: ProtectionOptions = ProtectionOptions(),
+        trustedRotatedCertSha256s: Set<String> = emptySet()
     ): TamperVerificationReport {
         val guards = mutableListOf<DefenseGuardResult>()
+
+        // Verify authenticated baseline HMAC seal first to detect tampered metadata
+        val expectedSeal = CryptoUtils.hmacSha256(
+            keyBytes = (baseline.signingCertSha256 + baseline.buildId).toByteArray(Charsets.UTF_8),
+            dataBytes = listOf(
+                baseline.appName,
+                baseline.appIconSha256,
+                baseline.criticalResourcesSha256,
+                baseline.protectedTextVaultSha256,
+                baseline.dexInventorySha256,
+                baseline.bytecodeMerkleRoot,
+                baseline.nativeLibsSha256,
+                baseline.manifestSha256,
+                baseline.signingCertSha256
+            ).joinToString("|").toByteArray(Charsets.UTF_8)
+        )
+        if (!expectedSeal.equals(baseline.masterSealHmacSha256, ignoreCase = true)) {
+            return TamperVerificationReport(
+                buildId = baseline.buildId,
+                packageName = baseline.packageName,
+                isOverallIntact = false,
+                guards = listOf(
+                    DefenseGuardResult(
+                        id = "guard_baseline_seal",
+                        name = "Baseline HMAC Seal Verification",
+                        status = GuardStatus.TAMPERED,
+                        expected = CryptoUtils.shortFingerprint(expectedSeal),
+                        actual = CryptoUtils.shortFingerprint(baseline.masterSealHmacSha256),
+                        detail = "Trusted build baseline metadata failed HMAC-SHA256 authentication."
+                    )
+                ),
+                checkedAtMillis = System.currentTimeMillis(),
+                summaryMessage = "TAMPER DETECTED: Baseline metadata HMAC seal invalid."
+            )
+        }
+
         val analysisResult = analyzer.analyzeApkFile(targetApk, targetApk.name, scanDexStrings = false)
         val analysis = analysisResult.getOrNull()
         val deepDex = runCatching { DexDeepAnalyzer.analyzeApk(targetApk) }.getOrNull()
@@ -145,24 +184,38 @@ class AntiTamperEngine(
         )
 
         // 3. Critical Resource Integrity Guard
-        val liveResHash = computeEntryGroupHash(targetApk) { name ->
-            name == "resources.arsc" || name.startsWith("res/xml/") || name.startsWith("res/values/")
-        }
-        val resOk = liveResHash == baseline.criticalResourcesSha256
-        guards.add(
-            DefenseGuardResult(
-                id = "guard_critical_res",
-                name = "Critical Resource Integrity Guard",
-                status = if (resOk) GuardStatus.VERIFIED else GuardStatus.TAMPERED,
-                expected = CryptoUtils.shortFingerprint(baseline.criticalResourcesSha256),
-                actual = CryptoUtils.shortFingerprint(liveResHash),
-                detail = if (resOk) "resources.arsc and critical XML resources intact." else "Critical resource table or XML modified."
+        if (options.enableResourceIntegrity) {
+            val liveResHash = computeEntryGroupHash(targetApk) { name ->
+                name == "resources.arsc" || name.startsWith("res/xml/") || name.startsWith("res/values/")
+            }
+            val resOk = liveResHash == baseline.criticalResourcesSha256
+            guards.add(
+                DefenseGuardResult(
+                    id = "guard_critical_res",
+                    name = "Critical Resource Integrity Guard",
+                    status = if (resOk) GuardStatus.VERIFIED else GuardStatus.TAMPERED,
+                    expected = CryptoUtils.shortFingerprint(baseline.criticalResourcesSha256),
+                    actual = CryptoUtils.shortFingerprint(liveResHash),
+                    detail = if (resOk) "resources.arsc and critical XML resources intact." else "Critical resource table or XML modified."
+                )
             )
-        )
+        } else {
+            guards.add(
+                DefenseGuardResult(
+                    id = "guard_critical_res",
+                    name = "Critical Resource Integrity Guard",
+                    status = GuardStatus.SKIPPED,
+                    expected = "Enabled",
+                    actual = "Disabled",
+                    detail = "Skipped — Resource Integrity disabled in Protection Settings."
+                )
+            )
+        }
 
         // 4. Protected Text Integrity Guard
         val liveVaultHash = computeSingleEntryHash(targetApk, "assets/n_protect_strings.enc")
         val vaultStatus = when {
+            !options.enableStringProtection -> GuardStatus.SKIPPED
             baseline.protectedTextVaultSha256.isBlank() || baseline.protectedTextVaultSha256 == "NONE" -> GuardStatus.WARNING
             liveVaultHash == baseline.protectedTextVaultSha256 -> GuardStatus.VERIFIED
             else -> GuardStatus.TAMPERED
@@ -175,66 +228,84 @@ class AntiTamperEngine(
                 expected = CryptoUtils.shortFingerprint(baseline.protectedTextVaultSha256),
                 actual = CryptoUtils.shortFingerprint(liveVaultHash),
                 detail = when (vaultStatus) {
-                    GuardStatus.VERIFIED -> "AES-256-GCM encrypted string vault matches build baseline."
+                    GuardStatus.VERIFIED -> "Encrypted string vault matches build baseline."
+                    GuardStatus.SKIPPED -> "Skipped — String Protection disabled in Protection Settings."
                     GuardStatus.WARNING -> "No encrypted text vault recorded in baseline."
                     else -> "Protected string vault missing or tampered."
                 }
             )
         )
 
-        // 5. DEX Integrity Guard
-        val liveDexHash = computeStringListHash(
-            analysis.dexFiles.sortedBy { it.entryName }.map { "${it.entryName}:${it.sha256}" }
-        )
-        val dexOk = liveDexHash == baseline.dexInventorySha256
-        guards.add(
-            DefenseGuardResult(
-                id = "guard_dex_integrity",
-                name = "DEX Integrity Guard",
-                status = if (dexOk) GuardStatus.VERIFIED else GuardStatus.TAMPERED,
-                expected = CryptoUtils.shortFingerprint(baseline.dexInventorySha256),
-                actual = CryptoUtils.shortFingerprint(liveDexHash),
-                detail = if (dexOk) "All ${analysis.dexFiles.size} DEX file digest(s) verified." else "One or more classes*.dex files were modified, added, or removed."
+        // 5. DEX Integrity Guard & 6. Bytecode Merkle Guard
+        if (options.enableDexIntegrity) {
+            val liveDexHash = computeStringListHash(
+                analysis.dexFiles.sortedBy { it.entryName }.map { "${it.entryName}:${it.sha256}" }
             )
-        )
-
-        // 6. Smali / Bytecode Integrity Guard (code_item Merkle root)
-        val smaliOk = deepDex.globalBytecodeMerkleRoot == baseline.bytecodeMerkleRoot
-        guards.add(
-            DefenseGuardResult(
-                id = "guard_bytecode_merkle",
-                name = "Smali/Bytecode Integrity Guard",
-                status = if (smaliOk) GuardStatus.VERIFIED else GuardStatus.TAMPERED,
-                expected = CryptoUtils.shortFingerprint(baseline.bytecodeMerkleRoot),
-                actual = CryptoUtils.shortFingerprint(deepDex.globalBytecodeMerkleRoot),
-                detail = if (smaliOk) "Method instruction-stream Merkle root matches." else "Detected Dalvik bytecode/method instruction alteration."
+            val dexOk = liveDexHash == baseline.dexInventorySha256
+            guards.add(
+                DefenseGuardResult(
+                    id = "guard_dex_integrity",
+                    name = "DEX Integrity Guard",
+                    status = if (dexOk) GuardStatus.VERIFIED else GuardStatus.TAMPERED,
+                    expected = CryptoUtils.shortFingerprint(baseline.dexInventorySha256),
+                    actual = CryptoUtils.shortFingerprint(liveDexHash),
+                    detail = if (dexOk) "All ${analysis.dexFiles.size} DEX file digest(s) verified." else "One or more classes*.dex files were modified, added, or removed."
+                )
             )
-        )
 
-        // 7. Native Library Integrity Guard
-        val liveNativeHash = computeStringListHash(
-            analysis.nativeLibs.sortedBy { it.entryName }.map { "${it.entryName}:${it.sha256}" }
-        )
-        val badElf = analysis.nativeLibs.count { !it.isElfValid || !it.matchesAbiWidth }
-        val nativeStatus = when {
-            liveNativeHash != baseline.nativeLibsSha256 -> GuardStatus.TAMPERED
-            badElf > 0 -> GuardStatus.WARNING
-            else -> GuardStatus.VERIFIED
+            val smaliOk = deepDex.globalBytecodeMerkleRoot == baseline.bytecodeMerkleRoot
+            guards.add(
+                DefenseGuardResult(
+                    id = "guard_bytecode_merkle",
+                    name = "Smali/Bytecode Integrity Guard",
+                    status = if (smaliOk) GuardStatus.VERIFIED else GuardStatus.TAMPERED,
+                    expected = CryptoUtils.shortFingerprint(baseline.bytecodeMerkleRoot),
+                    actual = CryptoUtils.shortFingerprint(deepDex.globalBytecodeMerkleRoot),
+                    detail = if (smaliOk) "Method instruction-stream Merkle root matches." else "Detected Dalvik bytecode/method instruction alteration."
+                )
+            )
+        } else {
+            guards.add(
+                DefenseGuardResult("guard_dex_integrity", "DEX Integrity Guard", GuardStatus.SKIPPED, "Enabled", "Disabled", "Skipped — DEX Integrity disabled in settings.")
+            )
+            guards.add(
+                DefenseGuardResult("guard_bytecode_merkle", "Smali/Bytecode Integrity Guard", GuardStatus.SKIPPED, "Enabled", "Disabled", "Skipped — DEX Integrity disabled in settings.")
+            )
         }
-        guards.add(
-            DefenseGuardResult(
-                id = "guard_native_libs",
-                name = "Native Library Integrity Guard",
-                status = nativeStatus,
-                expected = CryptoUtils.shortFingerprint(baseline.nativeLibsSha256),
-                actual = CryptoUtils.shortFingerprint(liveNativeHash),
-                detail = when (nativeStatus) {
-                    GuardStatus.VERIFIED -> "${analysis.nativeLibs.size} .so library hash(es) & ELF headers verified."
-                    GuardStatus.WARNING -> "Hashes match, but $badElf ELF/ABI anomaly detected."
-                    else -> "Native .so binaries altered or missing."
-                }
+
+        // 7. Native Library Integrity Guard (explicit missing-lib controlled failure)
+        if (options.enableNativeLibIntegrity) {
+            val liveNativeHash = computeStringListHash(
+                analysis.nativeLibs.sortedBy { it.entryName }.map { "${it.entryName}:${it.sha256}" }
             )
-        )
+            val badElf = analysis.nativeLibs.count { !it.isElfValid || !it.matchesAbiWidth }
+            val missingAllNative = baseline.nativeLibsSha256 != "NONE" && analysis.nativeLibs.isEmpty()
+            val nativeStatus = when {
+                missingAllNative -> GuardStatus.TAMPERED
+                liveNativeHash != baseline.nativeLibsSha256 -> GuardStatus.TAMPERED
+                badElf > 0 -> GuardStatus.WARNING
+                else -> GuardStatus.VERIFIED
+            }
+            guards.add(
+                DefenseGuardResult(
+                    id = "guard_native_libs",
+                    name = "Native Library Integrity Guard",
+                    status = nativeStatus,
+                    expected = CryptoUtils.shortFingerprint(baseline.nativeLibsSha256),
+                    actual = if (missingAllNative) "MISSING" else CryptoUtils.shortFingerprint(liveNativeHash),
+                    detail = when {
+                        missingAllNative -> "Expected native .so libraries are missing from the archive (controlled failure)."
+                        nativeStatus == GuardStatus.VERIFIED -> "${analysis.nativeLibs.size} .so library hash(es) & ELF headers verified."
+                        nativeStatus == GuardStatus.WARNING -> "Hashes match, but $badElf ELF/ABI anomaly detected."
+                        else -> "Native .so binaries altered or missing."
+                    }
+                )
+            )
+        } else {
+            guards.add(
+                DefenseGuardResult("guard_native_libs", "Native Library Integrity Guard", GuardStatus.SKIPPED, "Enabled", "Disabled", "Skipped — Native Library Integrity disabled in settings.")
+            )
+        }
 
         // 8. Manifest Integrity Guard
         val liveManifestHash = computeSingleEntryHash(targetApk, "AndroidManifest.xml")
@@ -250,23 +321,43 @@ class AntiTamperEngine(
             )
         )
 
-        // 9. Signing Certificate Integrity Guard
-        val liveCert = analysis.certificates.firstOrNull()?.sha256 ?: "UNSIGNED"
-        val certOk = liveCert.equals(baseline.signingCertSha256, ignoreCase = true)
-        guards.add(
-            DefenseGuardResult(
-                id = "guard_signing_cert",
-                name = "Signing Certificate Integrity Guard",
-                status = if (certOk) GuardStatus.VERIFIED else GuardStatus.TAMPERED,
-                expected = CryptoUtils.shortFingerprint(baseline.signingCertSha256),
-                actual = CryptoUtils.shortFingerprint(liveCert),
-                detail = if (certOk) "X.509 signing certificate identity verified." else "APK was re-signed with an untrusted certificate."
+        // 9. Signing Certificate Integrity Guard (rotation-aware)
+        if (options.enableSigningCertVerification) {
+            val liveCert = analysis.certificates.firstOrNull()?.sha256 ?: "UNSIGNED"
+            val directMatch = liveCert.equals(baseline.signingCertSha256, ignoreCase = true)
+            val rotatedMatch = trustedRotatedCertSha256s.any { it.equals(liveCert, ignoreCase = true) }
+            val certStatus = when {
+                directMatch || rotatedMatch -> GuardStatus.VERIFIED
+                else -> GuardStatus.TAMPERED
+            }
+            guards.add(
+                DefenseGuardResult(
+                    id = "guard_signing_cert",
+                    name = "Signing Certificate Integrity Guard",
+                    status = certStatus,
+                    expected = CryptoUtils.shortFingerprint(baseline.signingCertSha256),
+                    actual = CryptoUtils.shortFingerprint(liveCert),
+                    detail = when {
+                        directMatch -> "X.509 signing certificate identity verified."
+                        rotatedMatch -> "Verified via trusted signing-key rotation lineage."
+                        else -> "APK was re-signed with an untrusted certificate."
+                    }
+                )
             )
-        )
+        } else {
+            guards.add(
+                DefenseGuardResult("guard_signing_cert", "Signing Certificate Integrity Guard", GuardStatus.SKIPPED, "Enabled", "Disabled", "Skipped — Signing Certificate Verification disabled in settings.")
+            )
+        }
 
         // 10. Runtime Integrity Guard (live environment telemetry)
-        val runtimeResult = evaluateCurrentRuntimeGuard()
-        guards.add(runtimeResult)
+        if (options.enableRuntimeIntegrity) {
+            guards.add(evaluateCurrentRuntimeGuard())
+        } else {
+            guards.add(
+                DefenseGuardResult("guard_runtime", "Runtime Integrity Guard", GuardStatus.SKIPPED, "Enabled", "Disabled", "Skipped — Runtime Integrity disabled in settings.")
+            )
+        }
 
         val tamperedCount = guards.count { it.status == GuardStatus.TAMPERED }
         val overallIntact = tamperedCount == 0

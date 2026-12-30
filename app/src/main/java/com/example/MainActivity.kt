@@ -1,5 +1,6 @@
 package com.example
 
+import android.app.Activity
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
@@ -97,6 +98,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.model.NavDestination
 import com.example.ui.MainViewModel
+import com.example.ui.components.IntegrityLockOverlayDialog
 import com.example.ui.components.TamperVerificationDialog
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.InstalledAppsScreen
@@ -271,7 +273,10 @@ private fun NProtectionAppShell(viewModel: MainViewModel = viewModel()) {
                         onShareReport = viewModel::shareReport,
                         onViewReport = viewModel::viewReportForRecord,
                         isVerifyingTamper = uiState.isVerifyingTamper,
-                        onVerifyBuildIntegrity = viewModel::verifyLatestBuildIntegrity
+                        onVerifyBuildIntegrity = viewModel::verifyLatestBuildIntegrity,
+                        activeOptions = settings.protectionOptions,
+                        onSelectPreset = viewModel::selectPreset,
+                        onCustomizeOptions = { viewModel.navigateTo(NavDestination.SETTINGS) }
                     )
                     NavDestination.INSTALLED_APPS -> InstalledAppsScreen(
                         apps = uiState.installedApps,
@@ -340,7 +345,9 @@ private fun NProtectionAppShell(viewModel: MainViewModel = viewModel()) {
                             viewModel.importCustomKeystore(uri, name, alias, storePass, keyPass)
                         },
                         onCancelImportKeystore = { pendingKeystoreImportUri = null },
-                        onClearCache = viewModel::clearTempCache
+                        onClearCache = viewModel::clearTempCache,
+                        onSelectPreset = viewModel::selectPreset,
+                        onUpdateProtectionOptions = viewModel::updateProtectionOptions
                     )
                 }
             }
@@ -589,6 +596,17 @@ private fun NProtectionAppShell(viewModel: MainViewModel = viewModel()) {
         TamperVerificationDialog(
             report = report,
             onDismiss = viewModel::dismissTamperReport
+        )
+    }
+
+    // Controlled Non-Destructive Tamper Response Lock Dialog
+    if (uiState.integrityLockState.isLocked && uiState.currentDestination != NavDestination.REPORTS && uiState.latestTamperReport == null) {
+        IntegrityLockOverlayDialog(
+            lockState = uiState.integrityLockState,
+            safeCloseEnabled = settings.protectionOptions.safeCloseOnTamper,
+            onViewReports = { viewModel.navigateTo(NavDestination.REPORTS) },
+            onUnlockSafeMode = viewModel::unlockIntegrityLock,
+            onCloseSafely = { (context as? Activity)?.finishAffinity() }
         )
     }
 }
