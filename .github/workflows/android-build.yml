@@ -1,10 +1,11 @@
 # ==============================================================================
 # Universal Android Auto Build System — Owner: Mr TK
 # Triggers on push to main/master and manual workflow_dispatch.
-# Automatically detects Android app modules, installs matching SDK/JDK, builds
-# Debug, Release, and optional Unsigned APKs, signs temporary CI builds with
-# V1 + V2 + V3 (CN=Mr TK, alias mr-tk-auto-build), verifies signatures, and
-# uploads downloadable APK artifacts.
+# Self-contained: upgrades actions to Node 24 compatible versions, auto-detects
+# Android modules & SDK (including API 37 / 37.0), handles missing scripts or
+# CRLF line endings, builds Debug/Release/Unsigned APKs, signs temporary CI
+# builds with V1 + V2 + V3 (CN=Mr TK, alias mr-tk-auto-build), verifies with
+# apksigner, and uploads downloadable artifacts.
 # ==============================================================================
 name: Android Auto Build (Mr TK)
 
@@ -36,29 +37,48 @@ concurrency:
 jobs:
   build-android:
     name: Build & Verify Android APKs
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Set up JDK 21 (Temurin)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
 
       - name: Set up Gradle & restore cache
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-provider: basic
 
-      - name: Make scripts & Gradle Wrapper executable
+      - name: Normalize line endings & ensure executable permissions
+        shell: bash
         run: |
-          if [ -f "./gradlew" ]; then chmod +x ./gradlew; fi
-          if [ -d "./scripts" ]; then chmod +x ./scripts/*.sh || true; fi
+          set -euo pipefail
+          if [ -f "./gradlew" ]; then
+            sed -i 's/\r$//' ./gradlew || true
+            chmod +x ./gradlew
+          fi
+          if [ -d "./scripts" ]; then
+            for s in ./scripts/*.sh; do
+              if [ -f "$s" ]; then
+                sed -i 's/\r$//' "$s" || true
+                chmod +x "$s"
+              fi
+            done
+          fi
+          # Guarantee ANDROID_HOME / ANDROID_SDK_ROOT are exported for all steps
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=${SDK_DIR}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${SDK_DIR}" >> "$GITHUB_ENV"
+          echo "Android SDK root: ${SDK_DIR}"
 
       - name: Detect Android application modules, compileSdk & versions
         id: detect
@@ -84,7 +104,6 @@ jobs:
                 MAX_SDK="$sdk_num"
               fi
 
-              # Detect versionName / versionCode from first detected app module
               if [ "$PRIMARY_VERSION" = "1.0" ]; then
                 vn="$(grep -oE 'versionName[[:space:]]*=?[[:space:]]*"[^"]+"' "$build_file" | head -n1 | sed -E 's/.*"([^"]+)".*/\1/' || true)"
                 if [ -n "$vn" ]; then PRIMARY_VERSION="$vn"; fi
@@ -116,12 +135,55 @@ jobs:
         run: |
           set -euo pipefail
           SDK_VER="${{ steps.detect.outputs.compile_sdk }}"
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "platform-tools" "platforms;android-${SDK_VER}" || sdkmanager "platform-tools" "platforms;android-36" || sdkmanager "platform-tools" "platforms;android-35"
-          BT_PKG="$(sdkmanager --list | grep -oE 'build-tools;[0-9]+\.[0-9]+\.[0-9]+' | sort -V | tail -n1 || echo 'build-tools;35.0.0')"
-          sdkmanager "$BT_PKG" || true
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          export PATH="${SDK_DIR}/cmdline-tools/latest/bin:${SDK_DIR}/platform-tools:${PATH}"
 
-      - name: Check signing configuration (GitHub Secrets vs Mr TK auto-build key)
+          # Accept licenses without failing on SIGPIPE from `yes`
+          set +o pipefail
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          set -o pipefail
+
+          echo "Installing platform-tools and Android API ${SDK_VER}..."
+          sdkmanager --install "platform-tools" >/dev/null 2>&1 || true
+
+          # Try exact integer and minor-versioned platform IDs (e.g. android-37 and android-37.0)
+          INSTALLED_PLATFORM=0
+          for candidate in "platforms;android-${SDK_VER}" "platforms;android-${SDK_VER}.0"; do
+            echo "Trying SDK package: ${candidate}"
+            if sdkmanager --install "${candidate}"; then
+              INSTALLED_PLATFORM=1
+              break
+            fi
+          done
+
+          # Workaround for android-37.0 directory naming mismatch on Ubuntu runners
+          if [ -d "${SDK_DIR}/platforms/android-${SDK_VER}.0" ] && [ ! -e "${SDK_DIR}/platforms/android-${SDK_VER}" ]; then
+            ln -s "android-${SDK_VER}.0" "${SDK_DIR}/platforms/android-${SDK_VER}"
+            echo "Linked platforms/android-${SDK_VER}.0 -> android-${SDK_VER}"
+          fi
+
+          if [ "$INSTALLED_PLATFORM" -eq 0 ]; then
+            echo "Warning: exact platform android-${SDK_VER} not found, attempting latest available fallback."
+            sdkmanager --install "platforms;android-36" || sdkmanager --install "platforms;android-35" || true
+          fi
+
+          # Pick latest available build-tools without failing on pipefail
+          set +o pipefail
+          BT_PKG="$(sdkmanager --list 2>/dev/null | grep -oE 'build-tools;[0-9]+\.[0-9]+\.[0-9]+' | sort -V | tail -n1 || true)"
+          set -o pipefail
+          if [ -n "$BT_PKG" ]; then
+            echo "Installing ${BT_PKG}..."
+            sdkmanager --install "$BT_PKG" || true
+          else
+            sdkmanager --install "build-tools;35.0.0" || true
+          fi
+
+          echo "Installed platforms:"
+          ls -1 "${SDK_DIR}/platforms" || true
+          echo "Installed build-tools:"
+          ls -1 "${SDK_DIR}/build-tools" || true
+
+      - name: Prepare CI signing helper & configuration (Mr TK)
         id: signing
         shell: bash
         env:
@@ -134,8 +196,99 @@ jobs:
           CI_SIGN_DIR="${RUNNER_TEMP}/ci-signing"
           mkdir -p "$CI_SIGN_DIR"
 
+          # Create self-contained helper in RUNNER_TEMP so missing scripts/ never breaks CI
+          cat <<'HELPER_EOF' > "${CI_SIGN_DIR}/sign-helper.sh"
+          #!/usr/bin/env bash
+          set -euo pipefail
+          find_bt() {
+            local sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+            local latest
+            latest="$(find "$sdk/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+            if [[ -z "$latest" || ! -x "$latest/apksigner" ]]; then
+              echo "ERROR: apksigner not found in $sdk/build-tools" >&2
+              exit 1
+            fi
+            echo "$latest"
+          }
+          case "${1:-}" in
+            init-debug)
+              out="${2:-debug.keystore}"
+              if [[ ! -f "$out" ]]; then
+                keytool -genkeypair -keystore "$out" -storetype PKCS12 \
+                  -storepass android -alias androiddebugkey -keypass android \
+                  -keyalg RSA -keysize 2048 -validity 10000 \
+                  -dname "CN=Mr TK, OU=Auto Build Debug, O=Mr TK, C=BD" >/dev/null 2>&1
+                echo "Generated temporary CI debug keystore (CN=Mr TK)."
+              fi
+              ;;
+            init-temp-release)
+              out="$2"; alias_name="$3"; pass_file="$4"
+              gen_pass="$(openssl rand -base64 24 | tr -d '\n/=+' | cut -c1-24)"
+              echo "::add-mask::${gen_pass}"
+              printf '%s' "$gen_pass" > "$pass_file"
+              chmod 600 "$pass_file"
+              rm -f "$out"
+              keytool -genkeypair -keystore "$out" -storetype PKCS12 \
+                -storepass:file "$pass_file" -alias "$alias_name" -keypass:file "$pass_file" \
+                -keyalg RSA -keysize 2048 -validity 30 \
+                -dname "CN=Mr TK, OU=GitHub Actions Auto Build, O=Mr TK, C=BD" >/dev/null 2>&1
+              echo "Generated ephemeral CI release keystore (alias=${alias_name}, CN=Mr TK)."
+              ;;
+            sign-verify)
+              in_apk="$2"; out_apk="$3"; ks="$4"; alias_name="$5"; sp="$6"; kp="${7:-$sp}"
+              bt="$(find_bt)"
+              aligned="${out_apk}.aligned.tmp"
+              rm -f "$aligned" "$out_apk"
+              if [[ -x "$bt/zipalign" ]]; then
+                "$bt/zipalign" -f -p 4 "$in_apk" "$aligned"
+              else
+                cp "$in_apk" "$aligned"
+              fi
+              "$bt/apksigner" sign --ks "$ks" --ks-key-alias "$alias_name" \
+                --ks-pass "file:${sp}" --key-pass "file:${kp}" \
+                --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true \
+                --out "$out_apk" "$aligned"
+              rm -f "$aligned"
+              "$bt/apksigner" verify --verbose --print-certs "$out_apk" | grep -E "Verifies|Verified using v|Signer #1 certificate DN|Signer #1 certificate SHA-256" || true
+              "$bt/apksigner" verify "$out_apk"
+              echo "OK: Verified $(basename "$out_apk") with V1/V2/V3 signing."
+              ;;
+            verify)
+              apk="$2"
+              bt="$(find_bt)"
+              "$bt/apksigner" verify --verbose --print-certs "$apk" | grep -E "Verifies|Verified using v|Signer #1 certificate DN|Signer #1 certificate SHA-256" || true
+              "$bt/apksigner" verify "$apk"
+              ;;
+          esac
+          HELPER_EOF
+          chmod +x "${CI_SIGN_DIR}/sign-helper.sh"
+
+          # Also ensure unsigned Gradle init script exists in RUNNER_TEMP
+          if [ -f "scripts/unsigned-init.gradle.kts" ]; then
+            cp "scripts/unsigned-init.gradle.kts" "${CI_SIGN_DIR}/unsigned-init.gradle.kts"
+          else
+            cat <<'INIT_EOF' > "${CI_SIGN_DIR}/unsigned-init.gradle.kts"
+          gradle.projectsEvaluated {
+              allprojects {
+                  plugins.withId("com.android.application") {
+                      val ext = extensions.findByName("android") ?: return@withId
+                      try {
+                          val bts = ext.javaClass.getMethod("getBuildTypes").invoke(ext) as? Iterable<*> ?: return@withId
+                          for (bt in bts) {
+                              if (bt == null) continue
+                              if (bt.javaClass.getMethod("getName").invoke(bt) == "release") {
+                                  bt.javaClass.methods.firstOrNull { it.name == "setSigningConfig" && it.parameterCount == 1 }?.invoke(bt, null)
+                              }
+                          }
+                      } catch (_: Exception) {}
+                  }
+              }
+          }
+          INIT_EOF
+          fi
+
           # Ensure debug.keystore exists for debug builds (never committed to repo)
-          ./scripts/ci-auto-sign.sh init-debug "${GITHUB_WORKSPACE}/debug.keystore"
+          "${CI_SIGN_DIR}/sign-helper.sh" init-debug "${GITHUB_WORKSPACE}/debug.keystore"
 
           if [ -n "${SECRET_KS_B64:-}" ] && [ -n "${SECRET_STORE_PASS:-}" ]; then
             echo "Using personal release keystore from GitHub Secrets."
@@ -150,7 +303,7 @@ jobs:
           else
             echo "No personal GitHub signing secrets configured."
             echo "Generating temporary ephemeral CI release keystore (CN=Mr TK, alias=mr-tk-auto-build)."
-            ./scripts/ci-auto-sign.sh init-temp-release \
+            "${CI_SIGN_DIR}/sign-helper.sh" init-temp-release \
               "${CI_SIGN_DIR}/mr-tk-auto-build.p12" \
               "mr-tk-auto-build" \
               "${CI_SIGN_DIR}/store.pass"
@@ -176,7 +329,7 @@ jobs:
           while IFS= read -r apk; do
             FOUND=1
             echo "Found Debug APK: $apk"
-            ./scripts/ci-auto-sign.sh verify "$apk"
+            "${RUNNER_TEMP}/ci-signing/sign-helper.sh" verify "$apk"
             cp "$apk" "ci-artifacts/debug/"
           done < <(find . -path "*/build/outputs/apk/*debug*/*.apk" -type f ! -path "./ci-artifacts/*" | sort)
 
@@ -199,7 +352,7 @@ jobs:
 
           for mod in ${{ steps.detect.outputs.modules }}; do
             echo "=== Building unsigned base :${mod}:assembleRelease ==="
-            ./gradlew -I scripts/unsigned-init.gradle.kts ":${mod}:assembleRelease" --stacktrace --no-daemon
+            ./gradlew -I "${RUNNER_TEMP}/ci-signing/unsigned-init.gradle.kts" ":${mod}:assembleRelease" --stacktrace --no-daemon
           done
 
           FOUND=0
@@ -213,7 +366,7 @@ jobs:
               out_name="${clean_name%.apk}-mr-tk-temp-signed.apk"
             fi
             echo "Signing $raw_apk -> ci-artifacts/release/${out_name} (V1+V2+V3)"
-            ./scripts/ci-auto-sign.sh sign-verify \
+            "${RUNNER_TEMP}/ci-signing/sign-helper.sh" sign-verify \
               "$raw_apk" \
               "ci-artifacts/release/${out_name}" \
               "$KS_PATH" \
@@ -235,7 +388,7 @@ jobs:
           mkdir -p ci-artifacts/unsigned
           for mod in ${{ steps.detect.outputs.modules }}; do
             echo "=== Building unsigned :${mod}:assembleRelease ==="
-            ./gradlew -I scripts/unsigned-init.gradle.kts ":${mod}:assembleRelease" --stacktrace --no-daemon
+            ./gradlew -I "${RUNNER_TEMP}/ci-signing/unsigned-init.gradle.kts" ":${mod}:assembleRelease" --stacktrace --no-daemon
           done
 
           FOUND=0
@@ -283,7 +436,7 @@ jobs:
 
       - name: Upload Debug APK Artifact
         if: ${{ (inputs.build_type == '' || inputs.build_type == 'both' || inputs.build_type == 'debug') && hashFiles('ci-artifacts/debug/*.apk') != '' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: N-Protect-Debug-v${{ steps.detect.outputs.version_name }}-b${{ steps.detect.outputs.version_code }}
           path: |
@@ -295,7 +448,7 @@ jobs:
 
       - name: Upload Release APK Artifact
         if: ${{ (inputs.build_type == '' || inputs.build_type == 'both' || inputs.build_type == 'release') && hashFiles('ci-artifacts/release/*.apk') != '' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: N-Protect-Release-v${{ steps.detect.outputs.version_name }}-b${{ steps.detect.outputs.version_code }}-${{ steps.signing.outputs.mode }}
           path: |
@@ -307,7 +460,7 @@ jobs:
 
       - name: Upload Unsigned APK Artifact
         if: ${{ inputs.build_type == 'unsigned' && hashFiles('ci-artifacts/unsigned/*.apk') != '' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: N-Protect-Unsigned-v${{ steps.detect.outputs.version_name }}-b${{ steps.detect.outputs.version_code }}
           path: |
