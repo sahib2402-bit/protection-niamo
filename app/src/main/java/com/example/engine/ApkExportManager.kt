@@ -31,7 +31,8 @@ class ApkExportManager(private val context: Context) {
         val privateBackupPath: String?,
         val exportedApkUri: String?,
         val exportedFolderUri: String?,
-        val displayFolder: String
+        val displayFolder: String,
+        val extraArtifactPaths: Map<String, String> = emptyMap()
     )
 
     private val privateExportsRoot: File
@@ -43,7 +44,8 @@ class ApkExportManager(private val context: Context) {
         signedApkSource: File,
         originalApkSource: File?,
         reportText: String,
-        safTreeUriString: String?
+        safTreeUriString: String?,
+        extraArtifacts: Map<String, ByteArray> = emptyMap()
     ): ExportArtifacts = withContext(Dispatchers.IO) {
         val folderStamp = "${CryptoUtils.sanitizeFileName(appName)}_${System.currentTimeMillis()}"
         val privateFolder = File(privateExportsRoot, folderStamp).apply { mkdirs() }
@@ -61,6 +63,15 @@ class ApkExportManager(private val context: Context) {
             backupFile
         } else null
 
+        val extraPaths = mutableMapOf<String, String>()
+        val extraFiles = mutableMapOf<String, File>()
+        extraArtifacts.forEach { (fileName, bytes) ->
+            val f = File(privateFolder, fileName)
+            f.writeBytes(bytes)
+            extraPaths[fileName] = f.absolutePath
+            extraFiles[fileName] = f
+        }
+
         // Try user-chosen SAF Output Tree first
         if (!safTreeUriString.isNullOrBlank()) {
             val safResult = runCatching {
@@ -70,7 +81,8 @@ class ApkExportManager(private val context: Context) {
                     apkFileName = outputApkFileName,
                     apkFile = privateApk,
                     reportText = reportText,
-                    backupFile = privateBackup
+                    backupFile = privateBackup,
+                    extraFiles = extraFiles
                 )
             }.getOrNull()
             if (safResult != null) {
@@ -80,7 +92,8 @@ class ApkExportManager(private val context: Context) {
                     privateBackupPath = privateBackup?.absolutePath,
                     exportedApkUri = safResult.apkUri,
                     exportedFolderUri = safResult.folderUri,
-                    displayFolder = safResult.displayPath
+                    displayFolder = safResult.displayPath,
+                    extraArtifactPaths = extraPaths
                 )
             }
         }
@@ -108,13 +121,22 @@ class ApkExportManager(private val context: Context) {
                     sourceFile = privateBackup
                 )
             }
+            extraFiles.forEach { (name, file) ->
+                writeToMediaStoreDownloads(
+                    fileName = name,
+                    mimeType = mimeTypeForExtra(name),
+                    relativePath = relPath,
+                    sourceFile = file
+                )
+            }
             return@withContext ExportArtifacts(
                 privateApkPath = privateApk.absolutePath,
                 privateReportPath = privateReport.absolutePath,
                 privateBackupPath = privateBackup?.absolutePath,
                 exportedApkUri = apkUri?.toString(),
                 exportedFolderUri = null,
-                displayFolder = "/storage/emulated/0/$relPath"
+                displayFolder = "/storage/emulated/0/$relPath",
+                extraArtifactPaths = extraPaths
             )
         }
 
@@ -129,6 +151,7 @@ class ApkExportManager(private val context: Context) {
         privateApk.copyTo(outApk, overwrite = true)
         File(legacyDir, "Protection_Report.txt").writeText(reportText, Charsets.UTF_8)
         privateBackup?.copyTo(File(legacyDir, "Original_Backup.apk"), overwrite = true)
+        extraFiles.forEach { (name, file) -> file.copyTo(File(legacyDir, name), overwrite = true) }
 
         ExportArtifacts(
             privateApkPath = privateApk.absolutePath,
@@ -136,8 +159,15 @@ class ApkExportManager(private val context: Context) {
             privateBackupPath = privateBackup?.absolutePath,
             exportedApkUri = getFileProviderUri(privateApk).toString(),
             exportedFolderUri = null,
-            displayFolder = legacyDir.absolutePath
+            displayFolder = legacyDir.absolutePath,
+            extraArtifactPaths = extraPaths
         )
+    }
+
+    private fun mimeTypeForExtra(name: String): String = when {
+        name.endsWith(".zip") -> "application/zip"
+        name.endsWith(".txt") || name.endsWith(".map") || name.endsWith(".pro") -> "text/plain"
+        else -> "application/octet-stream"
     }
 
     private fun exportToSafTree(
@@ -146,7 +176,8 @@ class ApkExportManager(private val context: Context) {
         apkFileName: String,
         apkFile: File,
         reportText: String,
-        backupFile: File?
+        backupFile: File?,
+        extraFiles: Map<String, File>
     ): SafExportResult {
         val resolver = context.contentResolver
         val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
@@ -181,6 +212,15 @@ class ApkExportManager(private val context: Context) {
             if (backupUri != null) {
                 resolver.openOutputStream(backupUri)?.use { out ->
                     FileInputStream(backupFile).use { input -> input.copyTo(out) }
+                }
+            }
+        }
+
+        extraFiles.forEach { (name, file) ->
+            val uri = createSafFile(runFolderUri, mimeTypeForExtra(name), name)
+            if (uri != null) {
+                resolver.openOutputStream(uri)?.use { out ->
+                    FileInputStream(file).use { input -> input.copyTo(out) }
                 }
             }
         }

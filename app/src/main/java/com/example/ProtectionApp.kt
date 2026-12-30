@@ -8,6 +8,7 @@ import com.example.engine.ApkAnalyzer
 import com.example.engine.ApkExportManager
 import com.example.engine.ApkProtectionEngine
 import com.example.engine.ApkSigningEngine
+import com.example.engine.AntiTamperEngine
 import com.example.engine.InstalledAppsRepository
 
 class AppContainer(application: Application) {
@@ -15,9 +16,10 @@ class AppContainer(application: Application) {
     val offlineRepository: OfflineDataRepository = OfflineDataRepository(database)
     val settingsRepository: SettingsRepository = SettingsRepository(application)
     val apkAnalyzer: ApkAnalyzer = ApkAnalyzer(application)
+    val antiTamperEngine: AntiTamperEngine = AntiTamperEngine(application, apkAnalyzer)
     val signingEngine: ApkSigningEngine = ApkSigningEngine(application, apkAnalyzer)
     val exportManager: ApkExportManager = ApkExportManager(application)
-    val protectionEngine: ApkProtectionEngine = ApkProtectionEngine(application, signingEngine, exportManager)
+    val protectionEngine: ApkProtectionEngine = ApkProtectionEngine(application, signingEngine, exportManager, antiTamperEngine)
     val installedAppsRepository: InstalledAppsRepository = InstalledAppsRepository(application)
 }
 

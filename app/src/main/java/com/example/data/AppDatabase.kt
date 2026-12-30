@@ -10,6 +10,7 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import com.example.model.BuildFingerprint
 import com.example.model.KeystoreProfile
 import kotlinx.coroutines.flow.Flow
 
@@ -142,15 +143,119 @@ interface KeystoreDao {
     suspend fun deleteCustomById(id: Long)
 }
 
+@Entity(tableName = "build_baselines")
+data class BuildBaselineEntity(
+    @PrimaryKey val buildId: String,
+    val appName: String,
+    val packageName: String,
+    val signingCertSha256: String,
+    val appIconSha256: String,
+    val criticalResourcesSha256: String,
+    val protectedTextVaultSha256: String,
+    val dexInventorySha256: String,
+    val bytecodeMerkleRoot: String,
+    val nativeLibsSha256: String,
+    val manifestSha256: String,
+    val masterSealHmacSha256: String,
+    val createdAtMillis: Long
+) {
+    fun toModel(): BuildFingerprint = BuildFingerprint(
+        buildId = buildId,
+        appName = appName,
+        packageName = packageName,
+        signingCertSha256 = signingCertSha256,
+        appIconSha256 = appIconSha256,
+        criticalResourcesSha256 = criticalResourcesSha256,
+        protectedTextVaultSha256 = protectedTextVaultSha256,
+        dexInventorySha256 = dexInventorySha256,
+        bytecodeMerkleRoot = bytecodeMerkleRoot,
+        nativeLibsSha256 = nativeLibsSha256,
+        manifestSha256 = manifestSha256,
+        masterSealHmacSha256 = masterSealHmacSha256,
+        createdAtMillis = createdAtMillis
+    )
+
+    companion object {
+        fun fromModel(fp: BuildFingerprint): BuildBaselineEntity = BuildBaselineEntity(
+            buildId = fp.buildId,
+            appName = fp.appName,
+            packageName = fp.packageName,
+            signingCertSha256 = fp.signingCertSha256,
+            appIconSha256 = fp.appIconSha256,
+            criticalResourcesSha256 = fp.criticalResourcesSha256,
+            protectedTextVaultSha256 = fp.protectedTextVaultSha256,
+            dexInventorySha256 = fp.dexInventorySha256,
+            bytecodeMerkleRoot = fp.bytecodeMerkleRoot,
+            nativeLibsSha256 = fp.nativeLibsSha256,
+            manifestSha256 = fp.manifestSha256,
+            masterSealHmacSha256 = fp.masterSealHmacSha256,
+            createdAtMillis = fp.createdAtMillis
+        )
+    }
+}
+
+@Entity(tableName = "security_events")
+data class SecurityEventEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val buildId: String,
+    val appName: String,
+    val packageName: String,
+    val failedGuards: String,
+    val summaryMessage: String,
+    val severity: String,
+    val createdAtMillis: Long
+)
+
+@Dao
+interface BuildBaselineDao {
+    @Query("SELECT * FROM build_baselines ORDER BY createdAtMillis DESC")
+    fun observeBaselines(): Flow<List<BuildBaselineEntity>>
+
+    @Query("SELECT * FROM build_baselines WHERE buildId = :buildId LIMIT 1")
+    suspend fun getByBuildId(buildId: String): BuildBaselineEntity?
+
+    @Query("SELECT * FROM build_baselines WHERE packageName = :packageName ORDER BY createdAtMillis DESC LIMIT 1")
+    suspend fun getLatestForPackage(packageName: String): BuildBaselineEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertBaseline(entity: BuildBaselineEntity)
+
+    @Query("DELETE FROM build_baselines WHERE buildId = :buildId")
+    suspend fun deleteByBuildId(buildId: String)
+}
+
+@Dao
+interface SecurityEventDao {
+    @Query("SELECT * FROM security_events ORDER BY createdAtMillis DESC")
+    fun observeEvents(): Flow<List<SecurityEventEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertEvent(entity: SecurityEventEntity): Long
+
+    @Query("DELETE FROM security_events WHERE id = :id")
+    suspend fun deleteEventById(id: Long)
+
+    @Query("DELETE FROM security_events")
+    suspend fun clearEvents()
+}
+
 @Database(
-    entities = [ProjectEntity::class, ProtectionRecordEntity::class, KeystoreEntity::class],
-    version = 1,
+    entities = [
+        ProjectEntity::class,
+        ProtectionRecordEntity::class,
+        KeystoreEntity::class,
+        BuildBaselineEntity::class,
+        SecurityEventEntity::class
+    ],
+    version = 2,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun projectDao(): ProjectDao
     abstract fun protectionRecordDao(): ProtectionRecordDao
     abstract fun keystoreDao(): KeystoreDao
+    abstract fun buildBaselineDao(): BuildBaselineDao
+    abstract fun securityEventDao(): SecurityEventDao
 
     companion object {
         @Volatile
@@ -174,6 +279,8 @@ class OfflineDataRepository(private val db: AppDatabase) {
     val projects: Flow<List<ProjectEntity>> = db.projectDao().observeProjects()
     val records: Flow<List<ProtectionRecordEntity>> = db.protectionRecordDao().observeRecords()
     val keystores: Flow<List<KeystoreEntity>> = db.keystoreDao().observeKeystores()
+    val baselines: Flow<List<BuildBaselineEntity>> = db.buildBaselineDao().observeBaselines()
+    val securityEvents: Flow<List<SecurityEventEntity>> = db.securityEventDao().observeEvents()
 
     suspend fun saveProject(entity: ProjectEntity): Long = db.projectDao().insertProject(entity)
     suspend fun deleteProject(id: Long) = db.projectDao().deleteProjectById(id)
@@ -185,4 +292,13 @@ class OfflineDataRepository(private val db: AppDatabase) {
     suspend fun getKeystoreById(id: Long): KeystoreEntity? = db.keystoreDao().getById(id)
     suspend fun getBuiltInKeystore(): KeystoreEntity? = db.keystoreDao().getBuiltIn()
     suspend fun deleteCustomKeystore(id: Long) = db.keystoreDao().deleteCustomById(id)
+
+    suspend fun saveBaseline(entity: BuildBaselineEntity) = db.buildBaselineDao().insertBaseline(entity)
+    suspend fun getBaselineByBuildId(buildId: String): BuildBaselineEntity? = db.buildBaselineDao().getByBuildId(buildId)
+    suspend fun getLatestBaselineForPackage(packageName: String): BuildBaselineEntity? =
+        db.buildBaselineDao().getLatestForPackage(packageName)
+
+    suspend fun saveSecurityEvent(entity: SecurityEventEntity): Long = db.securityEventDao().insertEvent(entity)
+    suspend fun deleteSecurityEvent(id: Long) = db.securityEventDao().deleteEventById(id)
+    suspend fun clearSecurityEvents() = db.securityEventDao().clearEvents()
 }

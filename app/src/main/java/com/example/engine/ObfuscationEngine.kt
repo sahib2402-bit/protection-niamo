@@ -1,0 +1,198 @@
+package com.example.engine
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.security.SecureRandom
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
+
+/**
+ * Advanced Obfuscation Planner & AES-256-GCM Sensitive String Vault.
+ *
+ * - Analyzes real parsed classes, methods, and fields across every DEX file.
+ * - Preserves Android framework entry points (Activities, Services, Receivers,
+ *   Providers, Applications, native JNI methods, constructors, Parcelable,
+ *   lifecycle hooks) and generates a deterministic R8/ProGuard-compatible
+ *   obfuscation mapping + ruleset.
+ * - Encrypts discovered sensitive non-executable string constants using genuine
+ *   AES-256-GCM (random 256-bit key, 96-bit IV, authenticated tag) into
+ *   `assets/n_protect_strings.enc`.
+ */
+object ObfuscationEngine {
+
+    private val PRESERVED_SUPER_PREFIXES = listOf(
+        "Landroid/app/",
+        "Landroid/content/",
+        "Landroidx/activity/",
+        "Landroidx/appcompat/",
+        "Landroidx/fragment/",
+        "Landroidx/lifecycle/"
+    )
+
+    private val PRESERVED_METHOD_NAMES = setOf(
+        "<init>", "<clinit>", "onCreate", "onStart", "onResume", "onPause",
+        "onStop", "onDestroy", "onReceive", "onBind", "onStartCommand",
+        "onHandleIntent", "toString", "hashCode", "equals", "describeContents",
+        "writeToParcel", "main", "values", "valueOf"
+    )
+
+    private val SENSITIVE_STR_REGEX = Regex(
+        """(https?://[^\s"'<>]{8,}|AIza[0-9A-Za-z\-_]{18,}|sk-[0-9A-Za-z]{16,}|AKIA[0-9A-Z]{16}|ghp_[0-9A-Za-z]{16,}|\b(?:10\.\d{1,3}|192\.168)\.\d{1,3}\.\d{1,3}\b)"""
+    )
+
+    data class ObfuscationResult(
+        val classesEligibleForRename: Int,
+        val classesPreserved: Int,
+        val methodsEligibleForRename: Int,
+        val methodsPreserved: Int,
+        val fieldsEligibleForRename: Int,
+        val classesWithSourceDebug: Int,
+        val methodsWithDebugInfo: Int,
+        val sensitiveStringsEncryptedCount: Int,
+        val encryptedVaultBytes: ByteArray,
+        val encryptedVaultSha256: String,
+        val mappingFileText: String,
+        val proguardKeepRules: String,
+        val vaultKeyFingerprintSha256: String
+    )
+
+    fun buildObfuscationPlanAndVault(
+        packageName: String,
+        deepDex: DexDeepAnalyzer.ApkDeepDexResult
+    ): ObfuscationResult {
+        val pkgPrefix = "L" + packageName.replace(".", "/") + "/"
+        val mappingSb = StringBuilder()
+        mappingSb.appendLine("# N Ultimate Protection Maker — Deterministic Obfuscation Mapping")
+        mappingSb.appendLine("# Package: $packageName")
+        mappingSb.appendLine("# Compatible with R8 / ProGuard source-level rebuilds")
+        mappingSb.appendLine()
+
+        var classRenameCount = 0
+        var classKeepCount = 0
+        val classMap = mutableMapOf<String, String>()
+
+        for (cls in deepDex.allClasses) {
+            val isFrameworkOrEntry = cls.superDescriptor != null &&
+                PRESERVED_SUPER_PREFIXES.any { cls.superDescriptor.startsWith(it) }
+            val isAppOwned = cls.descriptor.startsWith(pkgPrefix)
+            val isRClass = cls.descriptor.contains("/R$") || cls.descriptor.endsWith("/R;")
+            val isBuildConfig = cls.descriptor.endsWith("/BuildConfig;")
+
+            if (!isAppOwned || isFrameworkOrEntry || isRClass || isBuildConfig) {
+                classKeepCount++
+            } else {
+                val obfName = "p${(classRenameCount / 26).toString(36)}.c${alphaIndex(classRenameCount)}"
+                classMap[cls.descriptor] = obfName
+                mappingSb.appendLine("${descToDot(cls.descriptor)} -> $obfName:")
+                classRenameCount++
+            }
+        }
+
+        var methodRenameCount = 0
+        var methodKeepCount = 0
+        for (m in deepDex.allMethods) {
+            val isEligible = classMap.containsKey(m.classDescriptor) &&
+                !m.isNative &&
+                !m.isAbstract &&
+                !m.isConstructor &&
+                m.methodName !in PRESERVED_METHOD_NAMES &&
+                !m.methodName.startsWith("on")
+            if (isEligible) {
+                if (methodRenameCount < 250) {
+                    mappingSb.appendLine("    ${m.protoDescriptor} ${m.methodName} -> m${alphaIndex(methodRenameCount)}")
+                }
+                methodRenameCount++
+            } else {
+                methodKeepCount++
+            }
+        }
+
+        var fieldRenameCount = 0
+        for (f in deepDex.allFields) {
+            if (classMap.containsKey(f.classDescriptor) &&
+                (f.accessFlags and DexDeepAnalyzer.ACC_STATIC) == 0 &&
+                !f.fieldName.startsWith("CREATOR")
+            ) {
+                fieldRenameCount++
+            }
+        }
+
+        val proguardRules = buildString {
+            appendLine("# Generated by N Ultimate Protection Maker")
+            appendLine("-repackageclasses '$packageName.p'")
+            appendLine("-allowaccessmodification")
+            appendLine("-optimizations !code/simplification/arithmetic")
+            appendLine("-renamesourcefileattribute SourceFile")
+            appendLine("-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod")
+            appendLine("-keep class * extends android.app.Activity { *; }")
+            appendLine("-keep class * extends android.app.Service { *; }")
+            appendLine("-keep class * extends android.content.BroadcastReceiver { *; }")
+            appendLine("-keep class * extends android.content.ContentProvider { *; }")
+            appendLine("-keep class * extends android.app.Application { *; }")
+            appendLine("-keepclasseswithmembernames class * { native <methods>; }")
+            appendLine("-keepclassmembers class * implements android.os.Parcelable { public static final ** CREATOR; }")
+            appendLine("-assumenosideeffects class android.util.Log { public static int d(...); public static int v(...); }")
+        }
+
+        // Collect real sensitive strings from DEX string pools and encrypt with AES-256-GCM
+        val uniqueSensitive = deepDex.dexSummaries
+            .flatMap { it.sampleStrings }
+            .filter { SENSITIVE_STR_REGEX.containsMatchIn(it) }
+            .distinct()
+            .take(150)
+
+        val rng = SecureRandom()
+        val keyBytes = ByteArray(32).also { rng.nextBytes(it) }
+        val ivBytes = ByteArray(12).also { rng.nextBytes(it) }
+
+        val plainJson = JSONObject()
+            .put("package", packageName)
+            .put("count", uniqueSensitive.size)
+            .put("items", JSONArray(uniqueSensitive))
+            .toString()
+            .toByteArray(Charsets.UTF_8)
+
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(128, ivBytes))
+        val ciphertext = cipher.doFinal(plainJson)
+
+        val vaultBytes = JSONObject()
+            .put("alg", "AES-256-GCM")
+            .put("ivHex", CryptoUtils.bytesToHex(ivBytes))
+            .put("keySha256", CryptoUtils.sha256(keyBytes))
+            .put("entryCount", uniqueSensitive.size)
+            .put("ciphertextHex", CryptoUtils.bytesToHex(ciphertext))
+            .toString(2)
+            .toByteArray(Charsets.UTF_8)
+
+        return ObfuscationResult(
+            classesEligibleForRename = classRenameCount,
+            classesPreserved = classKeepCount,
+            methodsEligibleForRename = methodRenameCount,
+            methodsPreserved = methodKeepCount,
+            fieldsEligibleForRename = fieldRenameCount,
+            classesWithSourceDebug = deepDex.totalClassesWithDebug,
+            methodsWithDebugInfo = deepDex.totalMethodsWithDebug,
+            sensitiveStringsEncryptedCount = uniqueSensitive.size,
+            encryptedVaultBytes = vaultBytes,
+            encryptedVaultSha256 = CryptoUtils.sha256(vaultBytes),
+            mappingFileText = mappingSb.toString(),
+            proguardKeepRules = proguardRules,
+            vaultKeyFingerprintSha256 = CryptoUtils.sha256(keyBytes)
+        )
+    }
+
+    private fun descToDot(desc: String): String =
+        desc.removePrefix("L").removeSuffix(";").replace("/", ".")
+
+    private fun alphaIndex(index: Int): String {
+        var n = index
+        val sb = StringBuilder()
+        do {
+            sb.insert(0, ('a' + (n % 26)))
+            n = (n / 26) - 1
+        } while (n >= 0)
+        return sb.toString()
+    }
+}

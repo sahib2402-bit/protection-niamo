@@ -97,6 +97,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.model.NavDestination
 import com.example.ui.MainViewModel
+import com.example.ui.components.TamperVerificationDialog
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.InstalledAppsScreen
 import com.example.ui.screens.ProjectsScreen
@@ -139,6 +140,8 @@ private fun NProtectionAppShell(viewModel: MainViewModel = viewModel()) {
     val projects by viewModel.projects.collectAsStateWithLifecycle()
     val records by viewModel.records.collectAsStateWithLifecycle()
     val keystores by viewModel.keystores.collectAsStateWithLifecycle()
+    val baselines by viewModel.baselines.collectAsStateWithLifecycle()
+    val securityEvents by viewModel.securityEvents.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
 
     var pendingKeystoreImportUri by remember { mutableStateOf<Uri?>(null) }
@@ -177,6 +180,17 @@ private fun NProtectionAppShell(viewModel: MainViewModel = viewModel()) {
     ) { uri ->
         if (uri != null) {
             pendingKeystoreImportUri = uri
+        }
+    }
+
+    // SAF External APK Picker for 10-Guard Tamper Verification against trusted Room baseline
+    val verifyApkPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.verifyExternalApkUri(uri)
+        } else {
+            viewModel.clearPendingTamperBaseline()
         }
     }
 
@@ -227,7 +241,8 @@ private fun NProtectionAppShell(viewModel: MainViewModel = viewModel()) {
                         onInstalledAppsClick = { viewModel.navigateTo(NavDestination.INSTALLED_APPS) },
                         onNavigate = viewModel::navigateTo,
                         onOpenProject = viewModel::openSavedProject,
-                        onOpenReport = viewModel::viewReportForRecord
+                        onOpenReport = viewModel::viewReportForRecord,
+                        selfRuntimeGuards = uiState.selfRuntimeGuards
                     )
                     NavDestination.PROJECTS -> ProjectsScreen(
                         projects = projects,
@@ -254,7 +269,9 @@ private fun NProtectionAppShell(viewModel: MainViewModel = viewModel()) {
                         onInstallApk = viewModel::installApk,
                         onOpenFolder = viewModel::openOutputFolder,
                         onShareReport = viewModel::shareReport,
-                        onViewReport = viewModel::viewReportForRecord
+                        onViewReport = viewModel::viewReportForRecord,
+                        isVerifyingTamper = uiState.isVerifyingTamper,
+                        onVerifyBuildIntegrity = viewModel::verifyLatestBuildIntegrity
                     )
                     NavDestination.INSTALLED_APPS -> InstalledAppsScreen(
                         apps = uiState.installedApps,
@@ -271,7 +288,21 @@ private fun NProtectionAppShell(viewModel: MainViewModel = viewModel()) {
                         onOpenFolder = viewModel::openOutputFolder,
                         onViewReport = viewModel::viewReportForRecord,
                         onShareReport = viewModel::shareReport,
-                        onDeleteRecord = viewModel::deleteRecord
+                        onDeleteRecord = viewModel::deleteRecord,
+                        onVerifyRecord = viewModel::verifySavedRecordIntegrity,
+                        onVerifyExternalRecord = { rec ->
+                            val match = baselines.firstOrNull { it.packageName == rec.packageName }
+                            if (match != null) {
+                                viewModel.prepareExternalTamperVerify(match.toModel())
+                                verifyApkPickerLauncher.launch(
+                                    arrayOf("application/vnd.android.package-archive", "application/octet-stream", "*/*")
+                                )
+                            } else {
+                                scope.launch {
+                                    snackbarHostState.showSnackbar("No trusted baseline for ${rec.appName}. Rebuild with v2 engine first.")
+                                }
+                            }
+                        }
                     )
                     NavDestination.REPORTS -> SecurityReportsScreen(
                         records = records,
@@ -281,7 +312,12 @@ private fun NProtectionAppShell(viewModel: MainViewModel = viewModel()) {
                         onShareReport = viewModel::shareReport,
                         onCopiedNotice = {
                             scope.launch { snackbarHostState.showSnackbar("Report copied to clipboard.") }
-                        }
+                        },
+                        selfRuntimeGuards = uiState.selfRuntimeGuards,
+                        securityEvents = securityEvents,
+                        onRefreshSelfIntegrity = viewModel::refreshSelfIntegrity,
+                        onDeleteSecurityEvent = viewModel::deleteSecurityEvent,
+                        onClearSecurityEvents = viewModel::clearSecurityEvents
                     )
                     NavDestination.SETTINGS -> SettingsScreen(
                         settings = settings,
@@ -545,6 +581,14 @@ private fun NProtectionAppShell(viewModel: MainViewModel = viewModel()) {
                     Text("Cancel")
                 }
             }
+        )
+    }
+
+    // 10-Guard Tamper Verification Results Dialog
+    uiState.latestTamperReport?.let { report ->
+        TamperVerificationDialog(
+            report = report,
+            onDismiss = viewModel::dismissTamperReport
         )
     }
 }

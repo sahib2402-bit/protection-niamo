@@ -54,6 +54,8 @@ import com.example.data.ProjectEntity
 import com.example.data.ProtectionRecordEntity
 import com.example.engine.CryptoUtils
 import com.example.model.AppSettingsState
+import com.example.model.DefenseGuardResult
+import com.example.model.GuardStatus
 import com.example.model.KeystoreProfile
 import com.example.model.NavDestination
 import com.example.ui.components.CyberCard
@@ -84,6 +86,7 @@ fun HomeScreen(
     onNavigate: (NavDestination) -> Unit,
     onOpenProject: (ProjectEntity) -> Unit,
     onOpenReport: (Long) -> Unit,
+    selfRuntimeGuards: List<DefenseGuardResult> = emptyList(),
     modifier: Modifier = Modifier
 ) {
     val previewPainter = if (LocalInspectionMode.current) {
@@ -352,6 +355,29 @@ fun HomeScreen(
                             .testTag("home_manage_keystore_button")
                     ) {
                         Text("Manage")
+                    }
+                }
+                if (selfRuntimeGuards.isNotEmpty()) {
+                    val hasTamper = selfRuntimeGuards.any { it.status == GuardStatus.TAMPERED }
+                    val hasWarn = selfRuntimeGuards.any { it.status == GuardStatus.WARNING }
+                    val okCount = selfRuntimeGuards.count { it.status == GuardStatus.VERIFIED }
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        StatusPill(
+                            text = if (hasTamper) "RUNTIME ALERT" else if (hasWarn) "RUNTIME ADVISORY ($okCount/${selfRuntimeGuards.size})" else "RUNTIME GUARDS OK ($okCount/${selfRuntimeGuards.size})",
+                            textColor = if (hasTamper) Color(0xFFEF4444) else if (hasWarn) Color(0xFFF59E0B) else EmeraldVerified,
+                            backgroundColor = if (hasTamper) Color(0xFF361216) else if (hasWarn) Color(0xFF33260F) else EmeraldContainer,
+                            dotColor = if (hasTamper) Color(0xFFEF4444) else if (hasWarn) Color(0xFFF59E0B) else EmeraldVerified
+                        )
+                        StatusPill(
+                            text = "10-GUARD DEFENSE v2",
+                            textColor = ElectricIris,
+                            backgroundColor = VividVioletContainer.copy(alpha = 0.5f)
+                        )
                     }
                 }
             }

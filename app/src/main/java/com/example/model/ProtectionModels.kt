@@ -228,7 +228,73 @@ data class ProtectionBuildResult(
     val identityChanged: Boolean,
     val warnings: List<String>,
     val fullReportText: String,
+    val createdAtMillis: Long,
+    val coverage: ProtectionCoverageSummary? = null
+)
+
+enum class GuardStatus {
+    VERIFIED,
+    WARNING,
+    TAMPERED,
+    SKIPPED
+}
+
+data class DefenseGuardResult(
+    val id: String,
+    val name: String,
+    val status: GuardStatus,
+    val expected: String,
+    val actual: String,
+    val detail: String
+)
+
+data class BuildFingerprint(
+    val buildId: String,
+    val appName: String,
+    val packageName: String,
+    val signingCertSha256: String,
+    val appIconSha256: String,
+    val criticalResourcesSha256: String,
+    val protectedTextVaultSha256: String,
+    val dexInventorySha256: String,
+    val bytecodeMerkleRoot: String,
+    val nativeLibsSha256: String,
+    val manifestSha256: String,
+    val masterSealHmacSha256: String,
     val createdAtMillis: Long
+)
+
+data class TamperVerificationReport(
+    val buildId: String,
+    val packageName: String,
+    val isOverallIntact: Boolean,
+    val guards: List<DefenseGuardResult>,
+    val checkedAtMillis: Long,
+    val summaryMessage: String
+)
+
+data class ProtectionCoverageSummary(
+    val dexCount: Int,
+    val totalClasses: Int,
+    val totalMethods: Int,
+    val vmCompiledMethods: Int,
+    val vmValidatedMethods: Int,
+    val vmSelfTestPassed: Boolean,
+    val dex2cTranspiledMethods: Int,
+    val dex2cCompiledToSo: Boolean,
+    val obfClassesEligible: Int,
+    val obfMethodsEligible: Int,
+    val obfFieldsEligible: Int,
+    val debugClassesFound: Int,
+    val debugMethodsFound: Int,
+    val encryptedStringsCount: Int,
+    val canConsolidateDex: Boolean,
+    val consolidationReason: String,
+    val skippedBreakdown: Map<String, Int>,
+    val buildFingerprint: BuildFingerprint?,
+    val dex2cBundlePath: String?,
+    val vmContainerPath: String?,
+    val obfMapPath: String?
 )
 
 data class KeystoreProfile(

@@ -65,6 +65,7 @@ import com.example.ui.components.CyberCard
 import com.example.ui.components.InfoBanner
 import com.example.ui.components.ModuleStatusPill
 import com.example.ui.components.MonoValueRow
+import com.example.ui.components.ProtectionCoverageCard
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.StatusPill
 import com.example.ui.components.VaultEmptyState
@@ -101,6 +102,8 @@ fun ProtectionScreen(
     onOpenFolder: (String?, String) -> Unit,
     onShareReport: (String, String) -> Unit,
     onViewReport: (Long) -> Unit,
+    isVerifyingTamper: Boolean = false,
+    onVerifyBuildIntegrity: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     LazyColumn(
@@ -185,6 +188,8 @@ fun ProtectionScreen(
             item {
                 ProtectionCompletedCard(
                     result = buildResult,
+                    isVerifyingTamper = isVerifyingTamper,
+                    onVerifyBuildIntegrity = onVerifyBuildIntegrity,
                     onInstallApk = { onInstallApk(buildResult.outputApkPath) },
                     onOpenFolder = { onOpenFolder(buildResult.exportedFolderUri, buildResult.exportedFolderDisplay) },
                     onShareReport = { onShareReport(buildResult.reportFilePath, buildResult.appName) },
@@ -331,7 +336,7 @@ fun ProtectionScreen(
 
                 Spacer(Modifier.height(14.dp))
                 InfoBanner(
-                    text = "Android Runtime requires executable DEX code to remain accessible. Only genuinely applied integrity checks, audits, packaging, and V1/V2/V3 signing are reported as APPLIED.",
+                    text = "Deep Multi-DEX parsing & 10-Guard fingerprinting run on every profile. ADVANCED & MAXIMUM add VM (.nvm) IR compilation, DEX2C C11/JNI source export (NDK required for .so), R8 obfuscation mapping & AES-256-GCM string vault.",
                     accent = ElectricIris,
                     icon = Icons.Outlined.Security
                 )
@@ -531,6 +536,8 @@ private fun LiveProcessingCard(
 @Composable
 private fun ProtectionCompletedCard(
     result: ProtectionBuildResult,
+    isVerifyingTamper: Boolean,
+    onVerifyBuildIntegrity: () -> Unit,
     onInstallApk: () -> Unit,
     onOpenFolder: () -> Unit,
     onShareReport: () -> Unit,
@@ -669,6 +676,14 @@ private fun ProtectionCompletedCard(
                     }
                 }
             }
+        }
+
+        result.coverage?.let { cov ->
+            ProtectionCoverageCard(
+                coverage = cov,
+                isVerifying = isVerifyingTamper,
+                onVerifyTamper = onVerifyBuildIntegrity
+            )
         }
 
         CyberCard {

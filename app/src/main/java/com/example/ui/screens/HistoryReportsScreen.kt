@@ -24,7 +24,9 @@ import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.InstallMobile
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
@@ -45,8 +47,11 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.ProtectionRecordEntity
+import com.example.data.SecurityEventEntity
 import com.example.engine.CryptoUtils
+import com.example.model.DefenseGuardResult
 import com.example.ui.components.CyberCard
+import com.example.ui.components.GuardStatusBadge
 import com.example.ui.components.MonoValueRow
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.StatusPill
@@ -73,6 +78,8 @@ fun ProtectionHistoryScreen(
     onViewReport: (Long) -> Unit,
     onShareReport: (String, String) -> Unit,
     onDeleteRecord: (Long) -> Unit,
+    onVerifyRecord: (ProtectionRecordEntity) -> Unit = {},
+    onVerifyExternalRecord: ((ProtectionRecordEntity) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     LazyColumn(
@@ -201,6 +208,26 @@ fun ProtectionHistoryScreen(
                             Text("Report")
                         }
                         OutlinedButton(
+                            onClick = { onVerifyRecord(rec) },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("verify_record_${rec.id}")
+                        ) {
+                            Icon(Icons.Filled.VerifiedUser, contentDescription = null, tint = EmeraldVerified, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Verify")
+                        }
+                        if (onVerifyExternalRecord != null) {
+                            OutlinedButton(
+                                onClick = { onVerifyExternalRecord(rec) },
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.height(48.dp)
+                            ) {
+                                Text("Check File")
+                            }
+                        }
+                        OutlinedButton(
                             onClick = { onShareReport(rec.reportFilePath, rec.appName) },
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.height(48.dp)
@@ -222,6 +249,11 @@ fun SecurityReportsScreen(
     onSelectRecord: (Long) -> Unit,
     onShareReport: (String, String) -> Unit,
     onCopiedNotice: () -> Unit,
+    selfRuntimeGuards: List<DefenseGuardResult> = emptyList(),
+    securityEvents: List<SecurityEventEntity> = emptyList(),
+    onRefreshSelfIntegrity: () -> Unit = {},
+    onDeleteSecurityEvent: (Long) -> Unit = {},
+    onClearSecurityEvents: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val clipboard = LocalClipboardManager.current
@@ -235,8 +267,131 @@ fun SecurityReportsScreen(
         item {
             SectionHeader(
                 title = "Security Reports",
-                subtitle = "Generated Protection_Report.txt documents stored offline"
+                subtitle = "Defense reports, live self-integrity & tamper event log"
             )
+        }
+
+        if (selfRuntimeGuards.isNotEmpty()) {
+            item {
+                CyberCard {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Live Self-Runtime Integrity",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = Color.White
+                            )
+                            Text(
+                                text = "Non-destructive runtime diagnostics for this app",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = CoolSlate
+                            )
+                        }
+                        IconButton(
+                            onClick = onRefreshSelfIntegrity,
+                            modifier = Modifier.testTag("refresh_self_integrity_button")
+                        ) {
+                            Icon(Icons.Outlined.Refresh, contentDescription = "Refresh integrity", tint = ElectricIris)
+                        }
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        selfRuntimeGuards.forEach { guard ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(ObsidianBlack.copy(alpha = 0.6f))
+                                    .padding(10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(guard.name, style = MaterialTheme.typography.titleSmall, color = Color.White)
+                                    Text(guard.actual, style = MaterialTheme.typography.bodySmall, color = CoolSlate)
+                                }
+                                Spacer(Modifier.width(8.dp))
+                                GuardStatusBadge(guard.status)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            CyberCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Security Events (${securityEvents.size})",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = Color.White
+                        )
+                        Text(
+                            text = "Tamper alerts recorded during 10-Guard verification",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = CoolSlate
+                        )
+                    }
+                    if (securityEvents.isNotEmpty()) {
+                        OutlinedButton(
+                            onClick = onClearSecurityEvents,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.height(48.dp)
+                        ) {
+                            Text("Clear")
+                        }
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                if (securityEvents.isEmpty()) {
+                    Text(
+                        text = "No tamper events recorded. Run Verify on any protected APK build to check all 10 guards.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = CoolSlate
+                    )
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        securityEvents.forEach { ev ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(CrimsonContainer.copy(alpha = 0.4f))
+                                    .padding(10.dp),
+                                verticalAlignment = Alignment.Top,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "${ev.appName} • ${ev.severity}",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = CrimsonAlert
+                                    )
+                                    Text(ev.failedGuards, style = MaterialTheme.typography.bodySmall, color = Color.White)
+                                    Text(
+                                        text = "${ev.buildId} • ${CryptoUtils.formatTimestamp(ev.createdAtMillis)}",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                                        color = CoolSlate
+                                    )
+                                }
+                                IconButton(onClick = { onDeleteSecurityEvent(ev.id) }) {
+                                    Icon(Icons.Filled.DeleteOutline, contentDescription = "Delete event", tint = CrimsonAlert)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         if (activeRecord == null) {

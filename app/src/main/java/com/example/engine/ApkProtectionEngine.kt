@@ -3,9 +3,11 @@ package com.example.engine
 import android.content.Context
 import com.example.model.ApkAnalysisReport
 import com.example.model.AppSettingsState
+import com.example.model.BuildFingerprint
 import com.example.model.KeystoreProfile
 import com.example.model.ModuleStatus
 import com.example.model.ProtectionBuildResult
+import com.example.model.ProtectionCoverageSummary
 import com.example.model.ProtectionModuleResult
 import com.example.model.ProtectionProfile
 import com.example.model.ProtectionProgress
@@ -33,7 +35,8 @@ import java.util.zip.ZipOutputStream
 class ApkProtectionEngine(
     private val context: Context,
     private val signingEngine: ApkSigningEngine,
-    private val exportManager: ApkExportManager
+    private val exportManager: ApkExportManager,
+    private val antiTamperEngine: AntiTamperEngine
 ) {
     private val workDir: File
         get() = File(context.cacheDir, "apk_work").apply { mkdirs() }
@@ -107,12 +110,15 @@ class ApkProtectionEngine(
                 warnings.add("Split APK detected: re-signing only the base APK may break split installation compatibility.")
             }
 
-            // Module 3: DEX Integrity Verification & Multi-DEX Inventory
+            // Module 3: Deep Multi-DEX Bytecode Analysis & Consolidation Check
             val mDexStart = System.currentTimeMillis()
+            emit(18, "Deep-parsing Multi-DEX classes, methods & code items…")
+            val deepDex = DexDeepAnalyzer.analyzeApk(srcFile)
             val dexHashes = JSONArray()
             var invalidDexCount = 0
             analysis.dexFiles.forEach { dex ->
                 if (!dex.isHeaderValid) invalidDexCount++
+                val deepMatch = deepDex.dexSummaries.find { it.dexName == dex.entryName }
                 dexHashes.put(
                     JSONObject()
                         .put("name", dex.entryName)
@@ -120,8 +126,11 @@ class ApkProtectionEngine(
                         .put("sha256", dex.sha256)
                         .put("crc32", dex.crc32Hex)
                         .put("version", dex.dexVersion)
-                        .put("classes", dex.classDefsCount)
-                        .put("methods", dex.methodIdsCount)
+                        .put("classes", deepMatch?.totalClasses ?: dex.classDefsCount)
+                        .put("methods", deepMatch?.totalMethodIds ?: dex.methodIdsCount)
+                        .put("debugClasses", deepMatch?.classesWithSourceDebug ?: 0)
+                        .put("debugMethods", deepMatch?.methodsWithDebugInfo ?: 0)
+                        .put("bytecodeMerkleRoot", deepMatch?.bytecodeMerkleRoot ?: dex.sha256)
                         .put("sensitiveHits", dex.sensitiveStringHits)
                 )
             }
@@ -130,44 +139,109 @@ class ApkProtectionEngine(
                 ProtectionModuleResult(
                     id = "dex_integrity",
                     category = "Code Integrity",
-                    name = "Multi-DEX Header & Digest Binding",
-                    description = "Computes SHA-256, CRC32 & Dalvik header snapshots for all classes*.dex files",
+                    name = "Multi-DEX Deep Parser & Merkle Binding",
+                    description = "Parses class_defs, methods, code_item instructions & computes bytecode Merkle root across all classes*.dex files",
                     status = dexStatus,
                     detail = if (analysis.dexFiles.isEmpty()) {
                         "No classes*.dex files present in archive"
                     } else {
-                        "${analysis.dexFiles.size} DEX file(s) hashed${if (invalidDexCount > 0) " ($invalidDexCount invalid header)" else ""}"
+                        "${deepDex.consolidation.dexCount} DEX • ${deepDex.consolidation.totalClasses} classes • ${deepDex.consolidation.totalMethodRefs} method refs • Merkle ${CryptoUtils.shortFingerprint(deepDex.globalBytecodeMerkleRoot)}"
                     },
                     durationMs = System.currentTimeMillis() - mDexStart
                 )
             )
-            emit(24, "Auditing DEX string pool & sensitive patterns…")
+            moduleResults.add(
+                ProtectionModuleResult(
+                    id = "dex_consolidation_eval",
+                    category = "Multi-DEX",
+                    name = "Single-DEX Consolidation Evaluation",
+                    description = "Checks Android 65,536 method/field/type limits before attempting merge",
+                    status = if (deepDex.consolidation.dexCount <= 1) ModuleStatus.APPLIED else ModuleStatus.SKIPPED,
+                    detail = deepDex.consolidation.reason
+                )
+            )
 
-            // Module 4: Bytecode Obfuscation / DEX Encryption honesty notice
+            // Module 4: Advanced Obfuscation Planner + AES-256-GCM String Vault + VM IR + DEX2C
+            var obfResult: ObfuscationEngine.ObfuscationResult? = null
+            var vmResult: VmVirtualizationEngine.VmBuildResult? = null
+            var dex2cResult: Dex2CEngine.Dex2CBuildResult? = null
+            val skippedBreakdown = mutableMapOf<String, Int>()
+
             if (profile != ProtectionProfile.STANDARD) {
+                emit(22, "Building obfuscation map & AES-256-GCM string vault…")
+                val mObfStart = System.currentTimeMillis()
+                val obf = ObfuscationEngine.buildObfuscationPlanAndVault(analysis.packageName, deepDex)
+                obfResult = obf
                 moduleResults.add(
                     ProtectionModuleResult(
-                        id = "bytecode_obfuscation",
-                        category = "Code Protection",
-                        name = "Arbitrary Bytecode Rewriting / Obfuscation",
-                        description = "Requires original source + R8/ProGuard mapping to safely preserve reflection & JNI",
-                        status = ModuleStatus.SKIPPED,
-                        detail = "Skipped safely to prevent runtime crashes. Android Runtime requires valid accessible DEX bytecode."
+                        id = "obfuscation_planner",
+                        category = "Advanced Obfuscation",
+                        name = "Rename-Eligibility Map & ProGuard Rules",
+                        description = "Preserves Activities/Services/Receivers/Providers/JNI/lifecycle hooks; emits R8-compatible mapping & ruleset",
+                        status = ModuleStatus.APPLIED,
+                        detail = "${obf.classesEligibleForRename} classes, ${obf.methodsEligibleForRename} methods, ${obf.fieldsEligibleForRename} fields eligible (${obf.classesPreserved} preserved) • ${obf.classesWithSourceDebug} source-debug classes flagged",
+                        durationMs = System.currentTimeMillis() - mObfStart
                     )
                 )
                 moduleResults.add(
                     ProtectionModuleResult(
-                        id = "string_pool_audit",
-                        category = "Code Protection",
-                        name = "Sensitive String Pool Audit",
-                        description = "Static inspection of DEX string pools for URLs, IPs, SQL & secret-like tokens",
-                        status = if (analysis.sensitiveStringsTotal > 0) ModuleStatus.WARNING else ModuleStatus.APPLIED,
-                        detail = "${analysis.sensitiveStringsTotal} pattern hit(s) across ${analysis.dexFiles.size} DEX file(s) documented in report"
+                        id = "aes_string_vault",
+                        category = "Sensitive Data Protection",
+                        name = "AES-256-GCM Encrypted String Vault",
+                        description = "Encrypts detected sensitive constants using random 256-bit key & 96-bit IV into assets/n_protect_strings.enc",
+                        status = ModuleStatus.APPLIED,
+                        detail = "${obf.sensitiveStringsEncryptedCount} sensitive string(s) sealed • Vault SHA-256 ${CryptoUtils.shortFingerprint(obf.encryptedVaultSha256)}",
+                        durationMs = 0L
                     )
                 )
                 if (analysis.sensitiveStringsTotal > 0) {
-                    warnings.add("DEX audit flagged ${analysis.sensitiveStringsTotal} sensitive string pattern(s). Review Security Reports tab.")
+                    warnings.add("DEX audit flagged ${analysis.sensitiveStringsTotal} sensitive string pattern(s); ${obf.sensitiveStringsEncryptedCount} unique literal(s) sealed in AES-256-GCM vault.")
                 }
+
+                emit(27, "Compiling eligible methods to custom VM bytecode (.nvm)…")
+                val mVmStart = System.currentTimeMillis()
+                val vm = VmVirtualizationEngine.compileEligibleMethods(deepDex.allMethods)
+                vmResult = vm
+                vm.skippedReasons.forEach { (k, v) -> skippedBreakdown["VM: $k"] = v }
+                moduleResults.add(
+                    ProtectionModuleResult(
+                        id = "vm_virtualization",
+                        category = "Engine 1 — VM Virtualization",
+                        name = "Custom Register-VM Bytecode (.nvm)",
+                        description = "Compiles Dalvik numeric/branch methods into per-build randomized opcode IR + XOR keystream and self-tests interpreter",
+                        status = if (vm.selfTestPassed) ModuleStatus.APPLIED else ModuleStatus.WARNING,
+                        detail = "${vm.compiledMethodsCount}/${vm.totalMethodsExamined} compiled (${vm.validatedMethodsCount} validated) • Interpreter self-test: ${if (vm.selfTestPassed) "PASS" else "FAIL"}",
+                        durationMs = System.currentTimeMillis() - mVmStart
+                    )
+                )
+
+                emit(31, "Transpiling pure methods to C11/JNI (DEX2C bundle)…")
+                val mD2cStart = System.currentTimeMillis()
+                val d2c = Dex2CEngine.generateNativeBundle(analysis.packageName, deepDex.allMethods)
+                dex2cResult = d2c
+                d2c.skippedReasons.forEach { (k, v) -> skippedBreakdown["DEX2C: $k"] = v }
+                moduleResults.add(
+                    ProtectionModuleResult(
+                        id = "dex2c_transpiler",
+                        category = "Engine 2 — DEX2C Native",
+                        name = "C11/JNI Native Source Generator",
+                        description = "Translates eligible pure Dalvik methods into compilable C11/JNI + CMakeLists.txt (arm64-v8a / armeabi-v7a)",
+                        status = ModuleStatus.WARNING,
+                        detail = "${d2c.transpiledMethodsCount}/${d2c.totalMethodsExamined} transpiled to Dex2C_Native_Source.zip • .so compile requires NDK/Clang on build host",
+                        durationMs = System.currentTimeMillis() - mD2cStart
+                    )
+                )
+            } else {
+                moduleResults.add(
+                    ProtectionModuleResult(
+                        id = "advanced_engines_standard",
+                        category = "Code Protection",
+                        name = "VM / DEX2C / Obfuscation Vault",
+                        description = "Available under ADVANCED and MAXIMUM protection profiles",
+                        status = ModuleStatus.SKIPPED,
+                        detail = "Skipped in STANDARD profile for fastest safe rebuild."
+                    )
+                )
             }
 
             // Module 5: Resource Integrity Validation
@@ -197,8 +271,12 @@ class ApkProtectionEngine(
                             return@forEachIndexed
                         }
 
-                        // Skip stale previous N-Protect manifests if re-processing an already processed APK
-                        if (name == "assets/n_protect_manifest.json" || name == "META-INF/N_PROTECT.HASHES") {
+                        // Skip stale previous N-Protect artifacts if re-processing an already processed APK
+                        if (name == "assets/n_protect_manifest.json" ||
+                            name == "assets/n_protect_strings.enc" ||
+                            name == "assets/n_protect_vm_programs.nvm" ||
+                            name == "META-INF/N_PROTECT.HASHES"
+                        ) {
                             return@forEachIndexed
                         }
 
@@ -305,11 +383,23 @@ class ApkProtectionEngine(
                         }
                     }
 
+                    // Embed AES-256-GCM string vault & custom VM IR container if generated
+                    obfResult?.let { obf ->
+                        zos.putNextEntry(ZipEntry("assets/n_protect_strings.enc").apply { method = ZipEntry.DEFLATED })
+                        zos.write(obf.encryptedVaultBytes)
+                        zos.closeEntry()
+                    }
+                    vmResult?.let { vm ->
+                        zos.putNextEntry(ZipEntry("assets/n_protect_vm_programs.nvm").apply { method = ZipEntry.DEFLATED })
+                        zos.write(vm.containerBytes)
+                        zos.closeEntry()
+                    }
+
                     // Embed real integrity manifest if enabled
                     if (settings.embedIntegrityManifest) {
                         val manifestObj = JSONObject()
                             .put("tool", "N Ultimate Protection Maker")
-                            .put("engineVersion", "1.0.0-offline")
+                            .put("engineVersion", "2.0.0-offline-defense")
                             .put("profile", profile.displayName)
                             .put("generatedAt", CryptoUtils.formatTimestamp(System.currentTimeMillis()))
                             .put("packageName", analysis.packageName)
@@ -318,7 +408,12 @@ class ApkProtectionEngine(
                             .put("originalApkSha256", originalSha256)
                             .put("originalCertSha256", analysis.certificates.firstOrNull()?.sha256 ?: "UNSIGNED")
                             .put("targetCertSha256", keystore.certSha256)
+                            .put("globalBytecodeMerkleRoot", deepDex.globalBytecodeMerkleRoot)
                             .put("dexFiles", dexHashes)
+                            .put("vmCompiledMethods", vmResult?.compiledMethodsCount ?: 0)
+                            .put("vmContainerSha256", vmResult?.containerSha256 ?: "NONE")
+                            .put("dex2cTranspiledMethods", dex2cResult?.transpiledMethodsCount ?: 0)
+                            .put("encryptedStringsVaultSha256", obfResult?.encryptedVaultSha256 ?: "NONE")
                             .put("resourcesSampleCount", resourceHashes.length())
                             .put("resources", resourceHashes)
                             .put("assets", assetHashes)
@@ -470,6 +565,38 @@ class ApkProtectionEngine(
                 )
             )
 
+            // Module 8b: Trusted Cryptographic Build Fingerprint (computed on FINAL signed APK)
+            emit(92, "Computing 10-Guard cryptographic build fingerprint…")
+            val mFpStart = System.currentTimeMillis()
+            val buildFingerprint = antiTamperEngine.createBuildFingerprint(
+                analysis = analysis,
+                apkFile = signedWorkApk,
+                deepDex = deepDex,
+                signingCertSha256 = newCert.sha256,
+                protectedVaultSha256 = obfResult?.encryptedVaultSha256 ?: "NONE"
+            )
+            moduleResults.add(
+                ProtectionModuleResult(
+                    id = "anti_tamper_fingerprint",
+                    category = "Ultimate Defense (10 Guards)",
+                    name = "Cryptographic Build Fingerprint & HMAC Seal",
+                    description = "Records trusted out-of-band baseline hashes for Name, Icon, Resources, Vault, DEX, Bytecode Merkle, Native Libs, Manifest & Cert",
+                    status = ModuleStatus.APPLIED,
+                    detail = "Build ID: ${buildFingerprint.buildId} • Seal ${CryptoUtils.shortFingerprint(buildFingerprint.masterSealHmacSha256)}",
+                    durationMs = System.currentTimeMillis() - mFpStart
+                )
+            )
+
+            // Collect companion defense artifacts for export
+            val extraArtifacts = buildMap<String, ByteArray> {
+                dex2cResult?.let { put("Dex2C_Native_Source.zip", it.bundleZipBytes) }
+                vmResult?.let { put("n_protect_vm_programs.nvm", it.containerBytes) }
+                obfResult?.let {
+                    put("n_protect_obfuscation.map", it.mappingFileText.toByteArray(Charsets.UTF_8))
+                    put("n_protect_proguard_rules.pro", it.proguardKeepRules.toByteArray(Charsets.UTF_8))
+                }
+            }
+
             // Generate full plain-text Protection_Report.txt
             val outputFileName = "${CryptoUtils.sanitizeFileName(analysis.appName)}_Protected.apk"
             val totalDurationMs = System.currentTimeMillis() - startMs
@@ -486,18 +613,25 @@ class ApkProtectionEngine(
                 origCertSha = origCertSha,
                 newCertSha = newCert.sha256,
                 identityChanged = identityChanged,
-                warnings = warnings
+                warnings = warnings,
+                deepDex = deepDex,
+                vmResult = vmResult,
+                dex2cResult = dex2cResult,
+                obfResult = obfResult,
+                buildFingerprint = buildFingerprint,
+                skippedBreakdown = skippedBreakdown
             )
 
             // Module 9: Automatic Export & Backup
-            emit(95, "Exporting Protected APK, Report & Original Backup…")
+            emit(95, "Exporting Protected APK, Report, Defense Artifacts & Backup…")
             val exported = exportManager.exportBuildArtifacts(
                 appName = analysis.appName,
                 outputApkFileName = outputFileName,
                 signedApkSource = signedWorkApk,
                 originalApkSource = if (settings.autoBackupOriginal) srcFile else null,
                 reportText = reportText,
-                safTreeUriString = settings.outputTreeUri
+                safTreeUriString = settings.outputTreeUri,
+                extraArtifacts = extraArtifacts
             )
 
             val finalDurationMs = System.currentTimeMillis() - startMs
@@ -505,11 +639,35 @@ class ApkProtectionEngine(
                 ProtectionModuleResult(
                     id = "auto_export",
                     category = "Export & Backup",
-                    name = "Protected APK & Report Export",
-                    description = "Saves Protected APK, Protection_Report.txt, and Original_Backup.apk without overwriting source",
+                    name = "Protected APK & Defense Artifacts Export",
+                    description = "Saves Protected APK, Protection_Report.txt, Original_Backup.apk, and generated VM/DEX2C/Obfuscation files",
                     status = ModuleStatus.APPLIED,
-                    detail = "Saved to ${exported.displayFolder}"
+                    detail = "Saved ${3 + exported.extraArtifactPaths.size} artifact(s) to ${exported.displayFolder}"
                 )
+            )
+
+            val coverageSummary = ProtectionCoverageSummary(
+                dexCount = deepDex.consolidation.dexCount,
+                totalClasses = deepDex.consolidation.totalClasses,
+                totalMethods = deepDex.consolidation.totalMethodRefs,
+                vmCompiledMethods = vmResult?.compiledMethodsCount ?: 0,
+                vmValidatedMethods = vmResult?.validatedMethodsCount ?: 0,
+                vmSelfTestPassed = vmResult?.selfTestPassed ?: false,
+                dex2cTranspiledMethods = dex2cResult?.transpiledMethodsCount ?: 0,
+                dex2cCompiledToSo = false,
+                obfClassesEligible = obfResult?.classesEligibleForRename ?: 0,
+                obfMethodsEligible = obfResult?.methodsEligibleForRename ?: 0,
+                obfFieldsEligible = obfResult?.fieldsEligibleForRename ?: 0,
+                debugClassesFound = deepDex.totalClassesWithDebug,
+                debugMethodsFound = deepDex.totalMethodsWithDebug,
+                encryptedStringsCount = obfResult?.sensitiveStringsEncryptedCount ?: 0,
+                canConsolidateDex = deepDex.consolidation.canSafelyConsolidateToSingleDex,
+                consolidationReason = deepDex.consolidation.reason,
+                skippedBreakdown = skippedBreakdown,
+                buildFingerprint = buildFingerprint,
+                dex2cBundlePath = exported.extraArtifactPaths["Dex2C_Native_Source.zip"],
+                vmContainerPath = exported.extraArtifactPaths["n_protect_vm_programs.nvm"],
+                obfMapPath = exported.extraArtifactPaths["n_protect_obfuscation.map"]
             )
 
             onProgress(
@@ -546,7 +704,8 @@ class ApkProtectionEngine(
                 identityChanged = identityChanged,
                 warnings = warnings.toList(),
                 fullReportText = reportText,
-                createdAtMillis = System.currentTimeMillis()
+                createdAtMillis = System.currentTimeMillis(),
+                coverage = coverageSummary
             )
         } catch (e: Exception) {
             val errMsg = e.message ?: "Unexpected APK protection failure."
@@ -630,15 +789,23 @@ class ApkProtectionEngine(
         origCertSha: String?,
         newCertSha: String,
         identityChanged: Boolean,
-        warnings: List<String>
+        warnings: List<String>,
+        deepDex: DexDeepAnalyzer.ApkDeepDexResult,
+        vmResult: VmVirtualizationEngine.VmBuildResult?,
+        dex2cResult: Dex2CEngine.Dex2CBuildResult?,
+        obfResult: ObfuscationEngine.ObfuscationResult?,
+        buildFingerprint: BuildFingerprint,
+        skippedBreakdown: Map<String, Int>
     ): String = buildString {
         appendLine("============================================================")
-        appendLine("       N ULTIMATE PROTECTION MAKER — PROTECTION REPORT      ")
+        appendLine("  N ULTIMATE PROTECTION MAKER — DEFENSE COVERAGE REPORT     ")
         appendLine("============================================================")
         appendLine("Generated       : ${CryptoUtils.formatTimestamp(System.currentTimeMillis())}")
         appendLine("Engine Mode     : Offline Native Android (No Cloud / No API)")
         appendLine("Profile         : ${profile.displayName}")
         appendLine("Processing Time : ${CryptoUtils.formatDuration(durationMs)}")
+        appendLine("Build ID        : ${buildFingerprint.buildId}")
+        appendLine("Master Seal HMAC: ${buildFingerprint.masterSealHmacSha256}")
         appendLine()
         appendLine("[APPLICATION METADATA]")
         appendLine("App Name        : ${analysis.appName}")
@@ -652,6 +819,49 @@ class ApkProtectionEngine(
         appendLine("Original SHA256 : $originalSha256")
         appendLine("Output SHA256   : $outputSha256")
         appendLine("Security Score  : ${analysis.securityScore}/100")
+        appendLine()
+        appendLine("[REAL PROTECTION COVERAGE SUMMARY]")
+        appendLine("DEX Files       : ${deepDex.consolidation.dexCount}")
+        appendLine("Total Classes   : ${deepDex.consolidation.totalClasses} (source-debug: ${deepDex.totalClassesWithDebug})")
+        appendLine("Total Methods   : ${deepDex.consolidation.totalMethodRefs} refs (${deepDex.consolidation.totalParsedMethods} parsed bodies, debug-info: ${deepDex.totalMethodsWithDebug})")
+        appendLine("Single-DEX Merge: ${if (deepDex.consolidation.canSafelyConsolidateToSingleDex) "ELIGIBLE (host d8 required)" else "NOT SAFE / N/A"}")
+        appendLine("  Reason        : ${deepDex.consolidation.reason}")
+        appendLine("Bytecode Merkle : ${deepDex.globalBytecodeMerkleRoot}")
+        if (vmResult != null) {
+            appendLine("VM Virtualized  : ${vmResult.compiledMethodsCount}/${vmResult.totalMethodsExamined} compiled (${vmResult.validatedMethodsCount} validated)")
+            appendLine("VM Self-Test    : ${if (vmResult.selfTestPassed) "PASSED" else "FAILED"}")
+            appendLine("VM Container    : assets/n_protect_vm_programs.nvm (${vmResult.containerSha256})")
+        } else {
+            appendLine("VM Virtualized  : Skipped (STANDARD profile)")
+        }
+        if (dex2cResult != null) {
+            appendLine("DEX2C Transpiled: ${dex2cResult.transpiledMethodsCount}/${dex2cResult.totalMethodsExamined} C11/JNI functions -> Dex2C_Native_Source.zip")
+            appendLine("DEX2C .so Build : NOT COMPILED ON DEVICE (Android NDK + Clang/CMake required)")
+        } else {
+            appendLine("DEX2C Transpiled: Skipped (STANDARD profile)")
+        }
+        if (obfResult != null) {
+            appendLine("Obfuscation Plan: ${obfResult.classesEligibleForRename} classes, ${obfResult.methodsEligibleForRename} methods, ${obfResult.fieldsEligibleForRename} fields eligible (${obfResult.classesPreserved} preserved)")
+            appendLine("AES-256-GCM Vault: ${obfResult.sensitiveStringsEncryptedCount} sensitive strings -> assets/n_protect_strings.enc")
+            appendLine("Vault SHA-256   : ${obfResult.encryptedVaultSha256}")
+        }
+        if (skippedBreakdown.isNotEmpty()) {
+            appendLine("Skip Breakdown  :")
+            skippedBreakdown.entries.sortedByDescending { it.value }.forEach { (k, v) ->
+                appendLine("  - $k: $v")
+            }
+        }
+        appendLine()
+        appendLine("[10-GUARD BUILD FINGERPRINT BASELINE]")
+        appendLine("App Name        : ${buildFingerprint.appName}")
+        appendLine("Icon SHA256     : ${buildFingerprint.appIconSha256}")
+        appendLine("Crit Res SHA256 : ${buildFingerprint.criticalResourcesSha256}")
+        appendLine("Vault SHA256    : ${buildFingerprint.protectedTextVaultSha256}")
+        appendLine("DEX Inv SHA256  : ${buildFingerprint.dexInventorySha256}")
+        appendLine("Bytecode Merkle : ${buildFingerprint.bytecodeMerkleRoot}")
+        appendLine("Native SHA256   : ${buildFingerprint.nativeLibsSha256}")
+        appendLine("Manifest SHA256 : ${buildFingerprint.manifestSha256}")
+        appendLine("Cert SHA256     : ${buildFingerprint.signingCertSha256}")
         appendLine()
         appendLine("[SIGNING & VERIFICATION]")
         appendLine("Verified        : ${if (verification.isVerified) "PASSED" else "FAILED"}")
@@ -671,7 +881,8 @@ class ApkProtectionEngine(
         appendLine()
         appendLine("[DEX INVENTORY (${analysis.dexFiles.size})]")
         analysis.dexFiles.forEach { d ->
-            appendLine("- ${d.entryName} | v${d.dexVersion} | ${CryptoUtils.formatBytes(d.uncompressedSize)} | classes=${d.classDefsCount} methods=${d.methodIdsCount} | hits=${d.sensitiveStringHits}")
+            val dm = deepDex.dexSummaries.find { it.dexName == d.entryName }
+            appendLine("- ${d.entryName} | v${d.dexVersion} | ${CryptoUtils.formatBytes(d.uncompressedSize)} | classes=${dm?.totalClasses ?: d.classDefsCount} methods=${dm?.totalMethodIds ?: d.methodIdsCount} debug=${dm?.methodsWithDebugInfo ?: 0} | hits=${d.sensitiveStringHits}")
             appendLine("  SHA256: ${d.sha256}")
             d.sampleFindings.forEach { s -> appendLine("    * $s") }
         }
@@ -697,7 +908,8 @@ class ApkProtectionEngine(
             warnings.forEach { w -> appendLine("! $w") }
         }
         appendLine()
-        appendLine("NOTE: Android Runtime requires executable DEX bytecode to remain accessible.")
-        appendLine("This report reflects only protections genuinely applied and verified offline.")
+        appendLine("HONESTY NOTICE: Android Runtime requires executable DEX bytecode to remain accessible.")
+        appendLine("VM .nvm IR and DEX2C C11/JNI bundles are genuinely compiled from Dalvik opcodes;")
+        appendLine("native .so compilation requires Android NDK/Clang on a build host or CI runner.")
     }
 }

@@ -6,13 +6,18 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ProtectionApp
+import com.example.data.BuildBaselineEntity
 import com.example.data.KeystoreEntity
 import com.example.data.ProjectEntity
 import com.example.data.ProtectionRecordEntity
+import com.example.data.SecurityEventEntity
 import com.example.engine.ApkExportManager
 import com.example.engine.ApkSigningEngine
 import com.example.model.ApkAnalysisReport
 import com.example.model.AppSettingsState
+import com.example.model.BuildFingerprint
+import com.example.model.DefenseGuardResult
+import com.example.model.GuardStatus
 import com.example.model.InstalledAppInfo
 import com.example.model.KeystoreProfile
 import com.example.model.ModuleStatus
@@ -21,6 +26,7 @@ import com.example.model.ProcessingMode
 import com.example.model.ProtectionBuildResult
 import com.example.model.ProtectionProfile
 import com.example.model.ProtectionProgress
+import com.example.model.TamperVerificationReport
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -46,7 +52,11 @@ data class MainUiState(
     val statusBannerMessage: String? = null,
     val errorDialogMessage: String? = null,
     val pendingInstallPermissionIntent: Intent? = null,
-    val activeKeystore: KeystoreProfile? = null
+    val activeKeystore: KeystoreProfile? = null,
+    val selfRuntimeGuards: List<DefenseGuardResult> = emptyList(),
+    val latestTamperReport: TamperVerificationReport? = null,
+    val isVerifyingTamper: Boolean = false,
+    val pendingTamperBaseline: BuildFingerprint? = null
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -55,6 +65,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val offlineRepo = container.offlineRepository
     private val settingsRepo = container.settingsRepository
     private val analyzer = container.apkAnalyzer
+    private val antiTamperEngine = container.antiTamperEngine
     private val signingEngine = container.signingEngine
     private val exportManager = container.exportManager
     private val protectionEngine = container.protectionEngine
@@ -74,10 +85,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val keystores: StateFlow<List<KeystoreEntity>> = offlineRepo.keystores
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val baselines: StateFlow<List<BuildBaselineEntity>> = offlineRepo.baselines
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val securityEvents: StateFlow<List<SecurityEventEntity>> = offlineRepo.securityEvents
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     val settings: StateFlow<AppSettingsState> = settingsRepo.settingsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppSettingsState())
 
     init {
+        _uiState.update { it.copy(selfRuntimeGuards = antiTamperEngine.getSelfRuntimeIntegritySummary()) }
         viewModelScope.launch {
             bootstrapDefaultKeystore()
             settingsRepo.settingsFlow.collect { s ->
@@ -85,6 +103,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 refreshActiveKeystore(s.activeKeystoreId)
             }
         }
+    }
+
+    fun refreshSelfIntegrity() {
+        val guards = antiTamperEngine.getSelfRuntimeIntegritySummary()
+        _uiState.update { it.copy(selfRuntimeGuards = guards) }
     }
 
     private suspend fun bootstrapDefaultKeystore() {
@@ -423,11 +446,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         createdAtMillis = built.createdAtMillis
                     )
                 )
+                built.coverage?.buildFingerprint?.let { fp ->
+                    offlineRepo.saveBaseline(BuildBaselineEntity.fromModel(fp))
+                }
                 _uiState.update {
                     it.copy(
                         latestBuildResult = built.copy(recordId = recId),
                         selectedReportRecordId = recId,
-                        statusBannerMessage = "Protected APK verified & exported."
+                        latestTamperReport = null,
+                        statusBannerMessage = "Protected APK verified, fingerprinted & exported."
                     )
                 }
             }.onFailure { err ->
@@ -654,6 +681,110 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update { it.copy(errorDialogMessage = err.message ?: "Keystore import failed.") }
             }
         }
+    }
+
+    fun verifyLatestBuildIntegrity() {
+        val built = _uiState.value.latestBuildResult ?: return
+        val fp = built.coverage?.buildFingerprint ?: run {
+            _uiState.update { it.copy(statusBannerMessage = "No build fingerprint recorded for this build.") }
+            return
+        }
+        viewModelScope.launch {
+            val target = File(built.outputApkPath)
+            if (!target.exists()) {
+                _uiState.update { it.copy(errorDialogMessage = "Protected APK file is no longer at ${built.outputApkPath}") }
+                return@launch
+            }
+            _uiState.update { it.copy(isVerifyingTamper = true) }
+            val report = antiTamperEngine.verifyApkAgainstBaseline(target, fp)
+            handleTamperReport(fp.appName, report)
+        }
+    }
+
+    fun verifySavedRecordIntegrity(record: ProtectionRecordEntity) {
+        viewModelScope.launch {
+            val baselineEntity = offlineRepo.getLatestBaselineForPackage(record.packageName)
+            if (baselineEntity == null) {
+                _uiState.update {
+                    it.copy(statusBannerMessage = "No trusted Room baseline found for ${record.appName}. Rebuild with v2 engine first.")
+                }
+                return@launch
+            }
+            val target = File(record.outputApkPath)
+            if (!target.exists()) {
+                _uiState.update { it.copy(errorDialogMessage = "Saved APK file missing: ${record.outputApkName}") }
+                return@launch
+            }
+            _uiState.update { it.copy(isVerifyingTamper = true) }
+            val report = antiTamperEngine.verifyApkAgainstBaseline(target, baselineEntity.toModel())
+            handleTamperReport(record.appName, report)
+        }
+    }
+
+    fun prepareExternalTamperVerify(baseline: BuildFingerprint) {
+        _uiState.update { it.copy(pendingTamperBaseline = baseline) }
+    }
+
+    fun clearPendingTamperBaseline() {
+        _uiState.update { it.copy(pendingTamperBaseline = null) }
+    }
+
+    fun verifyExternalApkUri(uri: Uri) {
+        val baseline = _uiState.value.pendingTamperBaseline ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isVerifyingTamper = true, pendingTamperBaseline = null) }
+            val copied = exportManager.copyUriToWorkFile(uri, "verify")
+            val (tempFile, _) = copied.getOrElse { err ->
+                _uiState.update {
+                    it.copy(isVerifyingTamper = false, errorDialogMessage = "Unable to read APK for verification: ${err.message}")
+                }
+                return@launch
+            }
+            try {
+                val report = antiTamperEngine.verifyApkAgainstBaseline(tempFile, baseline)
+                handleTamperReport(baseline.appName, report)
+            } finally {
+                runCatching { tempFile.delete() }
+            }
+        }
+    }
+
+    private suspend fun handleTamperReport(appName: String, report: TamperVerificationReport) {
+        if (!report.isOverallIntact) {
+            val failedNames = report.guards
+                .filter { it.status == GuardStatus.TAMPERED }
+                .joinToString(", ") { it.name }
+            offlineRepo.saveSecurityEvent(
+                SecurityEventEntity(
+                    buildId = report.buildId,
+                    appName = appName,
+                    packageName = report.packageName,
+                    failedGuards = failedNames,
+                    summaryMessage = report.summaryMessage,
+                    severity = "CRITICAL",
+                    createdAtMillis = report.checkedAtMillis
+                )
+            )
+        }
+        _uiState.update {
+            it.copy(
+                isVerifyingTamper = false,
+                latestTamperReport = report,
+                statusBannerMessage = report.summaryMessage
+            )
+        }
+    }
+
+    fun dismissTamperReport() {
+        _uiState.update { it.copy(latestTamperReport = null) }
+    }
+
+    fun deleteSecurityEvent(id: Long) {
+        viewModelScope.launch { offlineRepo.deleteSecurityEvent(id) }
+    }
+
+    fun clearSecurityEvents() {
+        viewModelScope.launch { offlineRepo.clearSecurityEvents() }
     }
 
     fun clearTempCache() {
