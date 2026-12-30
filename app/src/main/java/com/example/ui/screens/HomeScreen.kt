@@ -174,7 +174,7 @@ fun HomeScreen(
                                 ),
                                 contentPadding = PaddingValues(horizontal = 18.dp, vertical = 14.dp),
                                 modifier = Modifier
-                                    .weight(if (isWideScreen) 0f else 1f)
+                                    .then(if (!isWideScreen) Modifier.weight(1f) else Modifier)
                                     .height(50.dp)
                                     .testTag("home_select_apk_button")
                             ) {
@@ -201,7 +201,7 @@ fun HomeScreen(
                                 ),
                                 contentPadding = PaddingValues(horizontal = 18.dp, vertical = 14.dp),
                                 modifier = Modifier
-                                    .weight(if (isWideScreen) 0f else 1f)
+                                    .then(if (!isWideScreen) Modifier.weight(1f) else Modifier)
                                     .height(50.dp)
                                     .testTag("home_installed_apps_button")
                             ) {
