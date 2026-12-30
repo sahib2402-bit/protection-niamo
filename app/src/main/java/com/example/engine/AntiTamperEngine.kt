@@ -45,12 +45,12 @@ class AntiTamperEngine(
             name == "resources.arsc" || name.startsWith("res/xml/") || name.startsWith("res/values/")
         }
         val manifestHash = computeSingleEntryHash(apkFile, "AndroidManifest.xml")
-        val dexInventoryHash = computeStringListHash(
-            analysis.dexFiles.sortedBy { it.entryName }.map { "${it.entryName}:${it.sha256}" }
-        )
-        val nativeHash = computeStringListHash(
-            analysis.nativeLibs.sortedBy { it.entryName }.map { "${it.entryName}:${it.sha256}" }
-        )
+        val dexInventoryHash = computeEntryGroupHash(apkFile) { name ->
+            !name.contains("/") && name.startsWith("classes") && name.endsWith(".dex")
+        }
+        val nativeHash = computeEntryGroupHash(apkFile) { name ->
+            name.startsWith("lib/") && name.endsWith(".so")
+        }
 
         val masterSeal = CryptoUtils.hmacSha256(
             keyBytes = (signingCertSha256 + buildId).toByteArray(Charsets.UTF_8),

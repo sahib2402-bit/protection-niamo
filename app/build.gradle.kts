@@ -87,6 +87,12 @@ dependencies {
   // implementation(platform(libs.firebase.bom))
   // implementation(libs.accompanist.permissions)
   implementation(libs.android.tools.apksig)
+  implementation(libs.android.tools.smali.dexlib2)
+  constraints {
+    implementation("com.google.guava:listenablefuture:9999.0-empty-to-avoid-conflict-with-guava") {
+      because("guava 31.1-android bundled by smali-dexlib2 already includes ListenableFuture")
+    }
+  }
   implementation(libs.androidx.activity.compose)
   // implementation(libs.androidx.camera.camera2)
   // implementation(libs.androidx.camera.core)

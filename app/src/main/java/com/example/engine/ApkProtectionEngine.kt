@@ -1,6 +1,8 @@
 package com.example.engine
 
 import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
 import com.example.model.ApkAnalysisReport
 import com.example.model.AppSettingsState
 import com.example.model.BuildFingerprint
@@ -26,13 +28,14 @@ import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 
 /**
- * Executes the real offline APK packaging, integrity hashing, tamper-evidence
- * manifest generation, V1/V2/V3 signing, verification, and export pipeline.
+ * Executes the REAL offline APK binary transformation, resource/asset encryption,
+ * integrity baseline generation, V1/V2/V3 signing, verification, and export pipeline.
  *
- * Preserves all original executable DEX, manifest, resources, assets, and native
- * libraries intact. Transparently reports any technique (such as destructive
- * bytecode encryption or source-level symbol renaming) that cannot safely be
- * applied to arbitrary pre-compiled APKs.
+ * Uses Google's `smali-dexlib2` (`DexBinaryTransformer`) to genuinely rewrite
+ * `classes*.dex` (identifier renaming, debug stripping, keyed UTF-8 string encryption
+ * with injected `StrVault`, control-flow opaque predicates, `AssetVault` redirection,
+ * and `TamperGuard` certificate verification) plus `ResourceAssetVaultEngine` for
+ * real AES-256-GCM asset encryption with authenticated runtime recovery.
  */
 class ApkProtectionEngine(
     private val context: Context,
@@ -279,8 +282,93 @@ class ApkProtectionEngine(
                 )
             }
 
-            // Module 5: Resource Integrity Validation & Safe Metadata Reduction
-            emit(35, "Building resource & asset integrity manifest…")
+            // Module 4b: REAL AES-256-GCM Asset Protection (before DEX rewrite so AssetManager.open hooks align)
+            emit(33, "Encrypting eligible sensitive assets with AES-256-GCM…")
+            val mAssetStart = System.currentTimeMillis()
+            val assetVaultResult = ResourceAssetVaultEngine.encryptEligibleAssets(
+                srcApk = srcFile,
+                enabled = options.enableResourceIntegrity && options.enableStringProtection,
+                exclusions = StringVaultCodec.parseExclusions(options.stringExclusionsCsv)
+            )
+            moduleResults.add(
+                ProtectionModuleResult(
+                    id = "real_asset_encryption",
+                    category = "Step 3 — Resource Protection",
+                    name = "AES-256-GCM Asset Encryption & Recovery",
+                    description = "Encrypts eligible assets/*.{json,xml,txt,cfg,properties,...} with 256-bit AES-GCM and strips plaintext copies",
+                    status = when {
+                        assetVaultResult.encryptedCount > 0 -> ModuleStatus.APPLIED
+                        !options.enableResourceIntegrity || !options.enableStringProtection -> ModuleStatus.SKIPPED
+                        else -> ModuleStatus.SKIPPED
+                    },
+                    detail = when {
+                        assetVaultResult.encryptedCount > 0 ->
+                            "${assetVaultResult.encryptedCount} asset(s) encrypted (${CryptoUtils.formatBytes(assetVaultResult.totalPlaintextBytesRemoved)} plaintext stripped) • ${assetVaultResult.skippedAssets.size} skipped"
+                        else -> "No eligible sensitive asset files found to encrypt (${assetVaultResult.skippedAssets.size} non-sensitive/binary preserved)"
+                    },
+                    durationMs = System.currentTimeMillis() - mAssetStart
+                )
+            )
+
+            // Module 4c: REAL On-Device Binary DEX Transformation (smali-dexlib2)
+            emit(38, "Rewriting classes*.dex bytecode (renaming, debug strip, strings, CF, runtime guards)…")
+            val mDexRwStart = System.currentTimeMillis()
+            val manifestProtectedClasses = collectManifestComponentClasses(srcFile)
+            val dexTransformResult = DexBinaryTransformer.transformApkDexFiles(
+                srcApk = srcFile,
+                packageName = analysis.packageName,
+                options = options,
+                signingCertSha256 = keystore.certSha256,
+                assetVaultResult = assetVaultResult,
+                manifestProtectedClasses = manifestProtectedClasses,
+                apiLevel = analysis.minSdk.takeIf { it in 24..35 } ?: 28
+            )
+            dexTransformResult.skippedReasons.forEach { (k, v) -> skippedBreakdown["DEX: $k"] = v }
+            if (dexTransformResult.dexFilesFailed.isNotEmpty()) {
+                dexTransformResult.dexFilesFailed.forEach { (d, err) ->
+                    warnings.add("DEX transform failed for $d: $err")
+                }
+            }
+            val dexTransformStatus = when {
+                dexTransformResult.dexFilesFailed.isNotEmpty() && dexTransformResult.dexFilesModifiedCount == 0 -> ModuleStatus.FAILED
+                dexTransformResult.dexFilesFailed.isNotEmpty() -> ModuleStatus.WARNING
+                dexTransformResult.dexFilesModifiedCount > 0 -> ModuleStatus.APPLIED
+                else -> ModuleStatus.WARNING
+            }
+            moduleResults.add(
+                ProtectionModuleResult(
+                    id = "real_dex_transformation",
+                    category = "Step 2 — Binary DEX Rewrite",
+                    name = "Real Binary DEX Transformation (dexlib2)",
+                    description = "Physically rewrites classes*.dex and verifies output via DEX parser (sorted tables, SHA-1, Adler-32)",
+                    status = dexTransformStatus,
+                    detail = buildString {
+                        append("${dexTransformResult.dexFilesModifiedCount} DEX modified (${dexTransformResult.verifiedOutputDexCount} verified)")
+                        append(" • ${dexTransformResult.classesRenamedCount}c/${dexTransformResult.methodsRenamedCount}m/${dexTransformResult.fieldsRenamedCount}f renamed")
+                        append(" • ${dexTransformResult.debugClassesStripped}c/${dexTransformResult.debugMethodsStripped}m debug stripped")
+                        append(" • ${dexTransformResult.stringsEncryptedCount} strings encrypted")
+                        if (dexTransformResult.cfGuardsInjectedCount > 0) append(" • ${dexTransformResult.cfGuardsInjectedCount} CF guards")
+                        if (dexTransformResult.tamperHooksPatched > 0) append(" • ${dexTransformResult.tamperHooksPatched} tamper hook(s)")
+                        if (dexTransformResult.assetOpenHooksPatched > 0) append(" • ${dexTransformResult.assetOpenHooksPatched} asset hook(s)")
+                    },
+                    durationMs = System.currentTimeMillis() - mDexRwStart
+                )
+            )
+            if (dexTransformResult.runtimeClassesInjected.isNotEmpty()) {
+                moduleResults.add(
+                    ProtectionModuleResult(
+                        id = "injected_runtime_classes",
+                        category = "Step 2 & 4 — Injected Runtime",
+                        name = "Compatible Runtime Classes Injected in DEX",
+                        description = "Executes string recovery, asset decryption, and cert verification inside the target app itself",
+                        status = ModuleStatus.APPLIED,
+                        detail = "Injected: ${dexTransformResult.runtimeClassesInjected.joinToString { it.substringAfterLast('/').removeSuffix(";") }} • Tamper hooks: ${dexTransformResult.tamperHooksPatched}"
+                    )
+                )
+            }
+
+            // Module 5: Rebuild APK with transformed DEX, encrypted assets, integrity manifest & safe metadata reduction
+            emit(45, "Rebuilding APK with modified DEX & encrypted assets…")
             val mResStart = System.currentTimeMillis()
             val resourceHashes = JSONArray()
             val assetHashes = JSONArray()
@@ -288,8 +376,11 @@ class ApkProtectionEngine(
             var copiedCount = 0
             var strippedSigEntries = 0
             var strippedMetadataEntries = 0
+            var replacedDexEntries = 0
+            var replacedAssetEntries = 0
             var totalUncompressedBytes = 0L
             val stripMetadata = options.enableCodeObfuscation && options.metadataReduction
+            val writtenDexNames = mutableSetOf<String>()
 
             ZipFile(srcFile).use { zip ->
                 val entries = zip.entries().toList()
@@ -318,8 +409,33 @@ class ApkProtectionEngine(
                         if (name == "assets/n_protect_manifest.json" ||
                             name == "assets/n_protect_strings.enc" ||
                             name == "assets/n_protect_vm_programs.nvm" ||
+                            name == ResourceAssetVaultEngine.INDEX_ENTRY_NAME ||
+                            name.startsWith(ResourceAssetVaultEngine.ENCRYPTED_DIR_PREFIX) ||
                             name == "META-INF/N_PROTECT.HASHES"
                         ) {
+                            return@forEachIndexed
+                        }
+
+                        // Strip plaintext original asset if encrypted into assets/n_protect_enc/
+                        if (assetVaultResult.encryptedEntriesByOriginal.containsKey(name)) {
+                            replacedAssetEntries++
+                            return@forEachIndexed
+                        }
+
+                        // Write REAL transformed classes*.dex bytes instead of copying original bytes!
+                        val rewrittenDex = dexTransformResult.transformedDexBytes[name]
+                        if (rewrittenDex != null) {
+                            writtenDexNames.add(name)
+                            replacedDexEntries++
+                            val outEntry = ZipEntry(name).apply {
+                                method = ZipEntry.DEFLATED
+                                time = entry.time
+                            }
+                            zos.putNextEntry(outEntry)
+                            zos.write(rewrittenDex)
+                            zos.closeEntry()
+                            totalUncompressedBytes += rewrittenDex.size.toLong()
+                            copiedCount++
                             return@forEachIndexed
                         }
 
@@ -426,7 +542,39 @@ class ApkProtectionEngine(
                         }
                     }
 
-                    // Embed UTF-8 string vault & custom VM IR container if generated
+                    // Write any newly emitted runtime secondary DEX (e.g. when primary DEX was full)
+                    dexTransformResult.transformedDexBytes.forEach { (dexName, bytes) ->
+                        if (dexName !in writtenDexNames) {
+                            zos.putNextEntry(ZipEntry(dexName).apply { method = ZipEntry.DEFLATED })
+                            zos.write(bytes)
+                            zos.closeEntry()
+                            replacedDexEntries++
+                            totalUncompressedBytes += bytes.size.toLong()
+                        }
+                    }
+
+                    // Write REAL AES-256-GCM encrypted assets & index
+                    assetVaultResult.encryptedPayloads.forEach { (encName, encBytes) ->
+                        zos.putNextEntry(ZipEntry(encName).apply { method = ZipEntry.DEFLATED })
+                        zos.write(encBytes)
+                        zos.closeEntry()
+                        recordComponentHash(
+                            name = encName,
+                            size = encBytes.size.toLong(),
+                            sha256 = CryptoUtils.sha256(encBytes),
+                            profile = profile,
+                            resourceHashes = resourceHashes,
+                            assetHashes = assetHashes,
+                            nativeHashes = nativeHashes
+                        )
+                    }
+                    if (assetVaultResult.encryptedCount > 0) {
+                        zos.putNextEntry(ZipEntry(ResourceAssetVaultEngine.INDEX_ENTRY_NAME).apply { method = ZipEntry.DEFLATED })
+                        zos.write(assetVaultResult.indexJsonBytes)
+                        zos.closeEntry()
+                    }
+
+                    // Embed UTF-8 string vault backup & custom VM IR container if generated
                     obfResult?.takeIf { it.encryptedVaultBytes.isNotEmpty() }?.let { obf ->
                         zos.putNextEntry(ZipEntry("assets/n_protect_strings.enc").apply { method = ZipEntry.DEFLATED })
                         zos.write(obf.encryptedVaultBytes)
@@ -486,11 +634,11 @@ class ApkProtectionEngine(
             moduleResults.add(
                 ProtectionModuleResult(
                     id = "resource_asset_integrity",
-                    category = "Resource Protection",
-                    name = "Resource & Asset Integrity Manifest",
-                    description = "Validates and records SHA-256 digests of resources.arsc, res/ and assets/",
+                    category = "Step 5 — APK Rebuild",
+                    name = "Modified APK Rebuild & Integrity Manifest",
+                    description = "Rebuilds archive with rewritten DEX, encrypted assets, stripped old signatures & metadata",
                     status = ModuleStatus.APPLIED,
-                    detail = "Preserved $copiedCount entries • stripped $strippedSigEntries old sig + $strippedMetadataEntries metadata file(s) • ${if (settings.embedIntegrityManifest) "manifest embedded" else "external report only"}",
+                    detail = "Preserved $copiedCount entries • replaced $replacedDexEntries DEX + encrypted $replacedAssetEntries asset(s) • stripped $strippedSigEntries sig + $strippedMetadataEntries metadata file(s)",
                     durationMs = packDuration
                 )
             )
@@ -608,35 +756,78 @@ class ApkProtectionEngine(
                 )
             )
 
-            // Module 8b: Trusted Cryptographic Build Fingerprint (computed on FINAL signed APK)
-            emit(92, "Computing 10-Guard cryptographic build fingerprint…")
+            // Module 8b: Trusted Cryptographic Build Fingerprint (computed on FINAL TRANSFORMED signed APK!)
+            emit(92, "Verifying real binary changes & computing 10-Guard baseline…")
             val mFpStart = System.currentTimeMillis()
+            val transformedDeepDex = DexDeepAnalyzer.analyzeApk(signedWorkApk)
+            val outputSha256 = CryptoUtils.sha256File(signedWorkApk, bufSize)
+            val realMutationsTotal = dexTransformResult.totalBinaryMutations +
+                assetVaultResult.encryptedCount +
+                strippedMetadataEntries
+            if (realMutationsTotal == 0 || outputSha256 == originalSha256) {
+                warnings.add("WARNING: Output APK matches original structure — zero real DEX, asset, or metadata transformations were applied.")
+                moduleResults.add(
+                    ProtectionModuleResult(
+                        id = "truth_gate_check",
+                        category = "Verification Gate",
+                        name = "Real Transformation Audit",
+                        description = "Blocks false success reporting when zero binary changes occur",
+                        status = ModuleStatus.WARNING,
+                        detail = "No DEX bytecode, asset, or metadata bytes were transformed under current options."
+                    )
+                )
+            } else {
+                moduleResults.add(
+                    ProtectionModuleResult(
+                        id = "truth_gate_check",
+                        category = "Verification Gate",
+                        name = "Real Transformation Audit (Verified)",
+                        description = "Confirms final signed APK bytes genuinely differ from source",
+                        status = ModuleStatus.APPLIED,
+                        detail = "${dexTransformResult.dexFilesModifiedCount} DEX rewritten, ${assetVaultResult.encryptedCount} asset(s) AES-256-GCM encrypted, $strippedMetadataEntries metadata stripped"
+                    )
+                )
+            }
             val buildFingerprint = antiTamperEngine.createBuildFingerprint(
                 analysis = analysis,
                 apkFile = signedWorkApk,
-                deepDex = deepDex,
+                deepDex = transformedDeepDex,
                 signingCertSha256 = newCert.sha256,
                 protectedVaultSha256 = obfResult?.encryptedVaultSha256 ?: "NONE"
             )
             moduleResults.add(
                 ProtectionModuleResult(
                     id = "anti_tamper_fingerprint",
-                    category = "Ultimate Defense (10 Guards)",
+                    category = "Step 4 — Anti-Tamper Baseline",
                     name = "Cryptographic Build Fingerprint & HMAC Seal",
-                    description = "Records trusted out-of-band baseline hashes for Name, Icon, Resources, Vault, DEX, Bytecode Merkle, Native Libs, Manifest & Cert",
+                    description = "Records trusted out-of-band baseline hashes on the FINAL transformed APK",
                     status = ModuleStatus.APPLIED,
                     detail = "Build ID: ${buildFingerprint.buildId} • Seal ${CryptoUtils.shortFingerprint(buildFingerprint.masterSealHmacSha256)}",
                     durationMs = System.currentTimeMillis() - mFpStart
                 )
             )
 
-            // Collect companion defense artifacts for export
+            // Collect companion defense artifacts for export (real mapping reflects actual renames!)
+            val realMappingText = buildString {
+                if (dexTransformResult.actualMappingLines.isNotEmpty()) {
+                    appendLine("# ACTUAL APPLIED DEX BINARY RENAME MAPPING (smali-dexlib2)")
+                    appendLine("# Renamed: ${dexTransformResult.classesRenamedCount} classes, ${dexTransformResult.methodsRenamedCount} methods, ${dexTransformResult.fieldsRenamedCount} fields")
+                    dexTransformResult.actualMappingLines.forEach { appendLine(it) }
+                    appendLine()
+                }
+                obfResult?.let { append(it.mappingFileText) }
+            }
             val extraArtifacts = buildMap<String, ByteArray> {
                 dex2cResult?.let { put("Dex2C_Native_Source.zip", it.bundleZipBytes) }
                 vmResult?.let { put("n_protect_vm_programs.nvm", it.containerBytes) }
+                if (realMappingText.isNotBlank()) {
+                    put("n_protect_obfuscation.map", realMappingText.toByteArray(Charsets.UTF_8))
+                }
                 obfResult?.let {
-                    put("n_protect_obfuscation.map", it.mappingFileText.toByteArray(Charsets.UTF_8))
                     put("n_protect_proguard_rules.pro", it.proguardKeepRules.toByteArray(Charsets.UTF_8))
+                }
+                if (assetVaultResult.encryptedCount > 0) {
+                    put("n_protect_assets_index.json", assetVaultResult.indexJsonBytes)
                 }
             }
 
@@ -649,7 +840,7 @@ class ApkProtectionEngine(
                 outputFileName = outputFileName,
                 outputSize = signedWorkApk.length(),
                 originalSha256 = originalSha256,
-                outputSha256 = CryptoUtils.sha256File(signedWorkApk, bufSize),
+                outputSha256 = outputSha256,
                 durationMs = totalDurationMs,
                 modules = moduleResults,
                 verification = verification,
@@ -657,14 +848,16 @@ class ApkProtectionEngine(
                 newCertSha = newCert.sha256,
                 identityChanged = identityChanged,
                 warnings = warnings,
-                deepDex = deepDex,
+                deepDex = transformedDeepDex,
                 vmResult = vmResult,
                 dex2cResult = dex2cResult,
                 obfResult = obfResult,
                 buildFingerprint = buildFingerprint,
                 skippedBreakdown = skippedBreakdown,
                 options = options,
-                strippedMetadataEntries = strippedMetadataEntries
+                strippedMetadataEntries = strippedMetadataEntries,
+                dexTransform = dexTransformResult,
+                assetVault = assetVaultResult
             )
 
             // Module 9: Automatic Export & Backup
@@ -700,16 +893,16 @@ class ApkProtectionEngine(
                 vmSelfTestPassed = vmResult?.selfTestPassed ?: false,
                 dex2cTranspiledMethods = dex2cResult?.transpiledMethodsCount ?: 0,
                 dex2cCompiledToSo = false,
-                obfClassesEligible = obfResult?.classesEligibleForRename ?: 0,
-                obfMethodsEligible = obfResult?.methodsEligibleForRename ?: 0,
-                obfFieldsEligible = obfResult?.fieldsEligibleForRename ?: 0,
-                debugClassesFound = deepDex.totalClassesWithDebug,
-                debugMethodsFound = deepDex.totalMethodsWithDebug,
-                encryptedStringsCount = obfResult?.sensitiveStringsEncryptedCount ?: 0,
-                excludedStringsCount = obfResult?.excludedStringsCount ?: 0,
+                obfClassesEligible = dexTransformResult.classesRenamedCount,
+                obfMethodsEligible = dexTransformResult.methodsRenamedCount,
+                obfFieldsEligible = dexTransformResult.fieldsRenamedCount,
+                debugClassesFound = dexTransformResult.debugClassesStripped,
+                debugMethodsFound = dexTransformResult.debugMethodsStripped,
+                encryptedStringsCount = dexTransformResult.stringsEncryptedCount + (obfResult?.sensitiveStringsEncryptedCount ?: 0),
+                excludedStringsCount = dexTransformResult.stringsExcludedCount,
                 metadataFilesStripped = strippedMetadataEntries,
-                controlFlowOpaqueBlocksAdded = (vmResult?.opaqueBlocksAdded ?: 0) + (dex2cResult?.opaqueBlocksAdded ?: 0),
-                stringAlgorithm = obfResult?.stringAlgorithm ?: "DISABLED",
+                controlFlowOpaqueBlocksAdded = dexTransformResult.cfGuardsInjectedCount + (vmResult?.opaqueBlocksAdded ?: 0) + (dex2cResult?.opaqueBlocksAdded ?: 0),
+                stringAlgorithm = if (dexTransformResult.stringsEncryptedCount > 0) "DEX-STRVAULT + ${obfResult?.stringAlgorithm ?: "KEYED"}" else (obfResult?.stringAlgorithm ?: "DISABLED"),
                 activePresetName = options.preset.displayName,
                 canConsolidateDex = deepDex.consolidation.canSafelyConsolidateToSingleDex,
                 consolidationReason = deepDex.consolidation.reason,
@@ -809,6 +1002,31 @@ class ApkProtectionEngine(
                 ))
     }
 
+    private fun collectManifestComponentClasses(apkFile: File): Set<String> {
+        return try {
+            val pm = context.packageManager
+            val flags = PackageManager.GET_ACTIVITIES or
+                PackageManager.GET_SERVICES or
+                PackageManager.GET_RECEIVERS or
+                PackageManager.GET_PROVIDERS
+            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.PackageInfoFlags.of(flags.toLong()))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getPackageArchiveInfo(apkFile.absolutePath, flags)
+            } ?: return emptySet()
+            buildSet {
+                info.applicationInfo?.className?.takeIf { it.isNotBlank() }?.let(::add)
+                info.activities?.forEach { it.name?.takeIf { n -> n.isNotBlank() }?.let(::add) }
+                info.services?.forEach { it.name?.takeIf { n -> n.isNotBlank() }?.let(::add) }
+                info.receivers?.forEach { it.name?.takeIf { n -> n.isNotBlank() }?.let(::add) }
+                info.providers?.forEach { it.name?.takeIf { n -> n.isNotBlank() }?.let(::add) }
+            }
+        } catch (_: Exception) {
+            emptySet()
+        }
+    }
+
     private fun recordComponentHash(
         name: String,
         size: Long,
@@ -857,7 +1075,9 @@ class ApkProtectionEngine(
         buildFingerprint: BuildFingerprint,
         skippedBreakdown: Map<String, Int>,
         options: ProtectionOptions,
-        strippedMetadataEntries: Int
+        strippedMetadataEntries: Int,
+        dexTransform: DexBinaryTransformer.DexTransformResult,
+        assetVault: ResourceAssetVaultEngine.AssetVaultResult
     ): String = buildString {
         appendLine("============================================================")
         appendLine("  N ULTIMATE PROTECTION MAKER — DEFENSE COVERAGE REPORT     ")
@@ -887,11 +1107,28 @@ class ApkProtectionEngine(
         appendLine("Output SHA256   : $outputSha256")
         appendLine("Security Score  : ${analysis.securityScore}/100")
         appendLine()
-        appendLine("[REAL PROTECTION COVERAGE SUMMARY]")
-        appendLine("Metadata Stripped: $strippedMetadataEntries non-executable metadata file(s)")
+        appendLine("[REAL BINARY TRANSFORMATIONS APPLIED INSIDE APK]")
+        appendLine("DEX Files Modified : ${dexTransform.dexFilesModifiedCount} (${dexTransform.verifiedOutputDexCount} verified by dexlib2 parser)")
+        appendLine("Classes Renamed    : ${dexTransform.classesRenamedCount} (${dexTransform.classesPreservedCount} preserved for Android/reflection)")
+        appendLine("Methods Renamed    : ${dexTransform.methodsRenamedCount}")
+        appendLine("Fields Renamed     : ${dexTransform.fieldsRenamedCount}")
+        appendLine("Debug Stripped     : ${dexTransform.debugClassesStripped} source file(s), ${dexTransform.debugMethodsStripped} method debug table(s)")
+        appendLine("DEX Strings Enc.   : ${dexTransform.stringsEncryptedCount} (${dexTransform.unicodeStringsEncryptedCount} Unicode, ${dexTransform.stringsExcludedCount} excluded) via StrVault")
+        appendLine("CF Opaque Guards   : ${dexTransform.cfGuardsInjectedCount} injected into method bytecode")
+        appendLine("Assets Encrypted   : ${assetVault.encryptedCount} file(s) AES-256-GCM (${CryptoUtils.formatBytes(assetVault.totalPlaintextBytesRemoved)} plaintext removed)")
+        appendLine("Asset Hooks Patch  : ${dexTransform.assetOpenHooksPatched} AssetManager.open() call-site(s)")
+        appendLine("TamperGuard Inject : ${dexTransform.tamperGuardInjected} (${dexTransform.tamperHooksPatched} onCreate hook(s))")
+        appendLine("Runtime Classes    : ${dexTransform.runtimeClassesInjected.joinToString().ifBlank { "None" }}")
+        if (dexTransform.dexFilesFailed.isNotEmpty()) {
+            appendLine("FAILED DEX REWRITES:")
+            dexTransform.dexFilesFailed.forEach { (d, reason) -> appendLine("  - $d: $reason") }
+        }
+        appendLine("Metadata Stripped  : $strippedMetadataEntries non-executable metadata file(s)")
+        appendLine()
+        appendLine("[DEX & COMPANION ARTIFACT SUMMARY]")
         appendLine("DEX Files       : ${deepDex.consolidation.dexCount}")
-        appendLine("Total Classes   : ${deepDex.consolidation.totalClasses} (source-debug: ${deepDex.totalClassesWithDebug})")
-        appendLine("Total Methods   : ${deepDex.consolidation.totalMethodRefs} refs (${deepDex.consolidation.totalParsedMethods} parsed bodies, debug-info: ${deepDex.totalMethodsWithDebug})")
+        appendLine("Total Classes   : ${deepDex.consolidation.totalClasses} (remaining source-debug: ${deepDex.totalClassesWithDebug})")
+        appendLine("Total Methods   : ${deepDex.consolidation.totalMethodRefs} refs (${deepDex.consolidation.totalParsedMethods} parsed bodies, remaining debug-info: ${deepDex.totalMethodsWithDebug})")
         appendLine("Single-DEX Merge: ${if (deepDex.consolidation.canSafelyConsolidateToSingleDex) "ELIGIBLE (host d8 required)" else "NOT SAFE / N/A"}")
         appendLine("  Reason        : ${deepDex.consolidation.reason}")
         appendLine("Bytecode Merkle : ${deepDex.globalBytecodeMerkleRoot}")
