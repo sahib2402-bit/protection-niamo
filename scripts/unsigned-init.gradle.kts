@@ -1,28 +1,34 @@
 // Gradle Init Script used ONLY in GitHub Actions when build_type=unsigned is requested.
-// Clears signingConfig for release builds so an unsigned APK can be emitted for
-// later personal release signing WITHOUT modifying the project's app/build.gradle.kts.
+// Uses AGP AndroidComponentsExtension.finalizeDsl (runs BEFORE task configuration)
+// so :app:packageRelease produces a genuinely unsigned APK without modifying
+// app/build.gradle.kts.
 
-gradle.projectsEvaluated {
-    allprojects {
-        plugins.withId("com.android.application") {
-            val androidExt = extensions.findByName("android") ?: return@withId
-            try {
-                val getBuildTypes = androidExt.javaClass.getMethod("getBuildTypes")
-                val buildTypes = getBuildTypes.invoke(androidExt) as? Iterable<*> ?: return@withId
-                for (bt in buildTypes) {
-                    if (bt == null) continue
-                    val getName = bt.javaClass.getMethod("getName")
-                    if (getName.invoke(bt) == "release") {
-                        val methods = bt.javaClass.methods.filter {
-                            it.name == "setSigningConfig" && it.parameterCount == 1
+import org.gradle.api.Action
+
+gradle.beforeProject { proj ->
+    proj.pluginManager.withPlugin("com.android.application") {
+        val components = proj.extensions.findByName("androidComponents") ?: return@withPlugin
+        try {
+            val method = components.javaClass.getMethod("finalizeDsl", Action::class.java)
+            method.invoke(components, Action<Any> { dsl ->
+                try {
+                    val buildTypes = dsl.javaClass.getMethod("getBuildTypes").invoke(dsl) as? Iterable<*>
+                        ?: return@Action
+                    for (bt in buildTypes) {
+                        if (bt == null) continue
+                        if (bt.javaClass.getMethod("getName").invoke(bt) == "release") {
+                            bt.javaClass.methods
+                                .firstOrNull { it.name == "setSigningConfig" && it.parameterCount == 1 }
+                                ?.invoke(bt, null)
+                            println("Mr TK CI Init: finalizeDsl cleared signingConfig for ${proj.path}:release")
                         }
-                        methods.firstOrNull()?.invoke(bt, null)
-                        println("Mr TK CI Init: Cleared signingConfig for :${path}:release to emit unsigned APK.")
                     }
+                } catch (e: Exception) {
+                    println("Mr TK CI Init: could not clear release signingConfig (${e.message})")
                 }
-            } catch (e: Exception) {
-                println("Mr TK CI Init: Notice - could not clear signingConfig automatically (${e.message}).")
-            }
+            })
+        } catch (e: Exception) {
+            println("Mr TK CI Init: finalizeDsl hook unavailable (${e.message})")
         }
     }
 }

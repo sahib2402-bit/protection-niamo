@@ -1,11 +1,11 @@
 # ==============================================================================
 # Universal Android Auto Build System — Owner: Mr TK
 # Triggers on push to main/master and manual workflow_dispatch.
-# Self-contained: upgrades actions to Node 24 compatible versions, auto-detects
-# Android modules & SDK (including API 37 / 37.0), handles missing scripts or
-# CRLF line endings, builds Debug/Release/Unsigned APKs, signs temporary CI
-# builds with V1 + V2 + V3 (CN=Mr TK, alias mr-tk-auto-build), verifies with
-# apksigner, and uploads downloadable artifacts.
+# Self-contained: Node 24 compatible actions, auto-detects Android modules &
+# SDK (including API 37 / 37.0), handles missing scripts or CRLF line endings,
+# builds Debug / Release / Unsigned APKs, signs temporary CI builds with
+# V1 + V2 + V3 (CN=Mr TK, alias mr-tk-auto-build), verifies with apksigner,
+# and uploads downloadable artifacts.
 # ==============================================================================
 name: Android Auto Build (Mr TK)
 
@@ -74,7 +74,6 @@ jobs:
               fi
             done
           fi
-          # Guarantee ANDROID_HOME / ANDROID_SDK_ROOT are exported for all steps
           SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           echo "ANDROID_HOME=${SDK_DIR}" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=${SDK_DIR}" >> "$GITHUB_ENV"
@@ -98,7 +97,6 @@ jobs:
                 MODULES="${MODULES} ${mod_name}"
               fi
 
-              # Detect compileSdk (supports compileSdk = 36, compileSdk 36, release(37))
               sdk_num="$(grep -oE "compileSdk[[:space:]]*=?[[:space:]]*[0-9]+|release\([0-9]+\)" "$build_file" | grep -oE "[0-9]+" | sort -nr | head -n1 || true)"
               if [ -n "$sdk_num" ] && [ "$sdk_num" -gt "$MAX_SDK" ]; then
                 MAX_SDK="$sdk_num"
@@ -138,7 +136,6 @@ jobs:
           SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           export PATH="${SDK_DIR}/cmdline-tools/latest/bin:${SDK_DIR}/platform-tools:${PATH}"
 
-          # Accept licenses without failing on SIGPIPE from `yes`
           set +o pipefail
           yes | sdkmanager --licenses >/dev/null 2>&1 || true
           set -o pipefail
@@ -146,7 +143,6 @@ jobs:
           echo "Installing platform-tools and Android API ${SDK_VER}..."
           sdkmanager --install "platform-tools" >/dev/null 2>&1 || true
 
-          # Try exact integer and minor-versioned platform IDs (e.g. android-37 and android-37.0)
           INSTALLED_PLATFORM=0
           for candidate in "platforms;android-${SDK_VER}" "platforms;android-${SDK_VER}.0"; do
             echo "Trying SDK package: ${candidate}"
@@ -156,18 +152,16 @@ jobs:
             fi
           done
 
-          # Workaround for android-37.0 directory naming mismatch on Ubuntu runners
           if [ -d "${SDK_DIR}/platforms/android-${SDK_VER}.0" ] && [ ! -e "${SDK_DIR}/platforms/android-${SDK_VER}" ]; then
             ln -s "android-${SDK_VER}.0" "${SDK_DIR}/platforms/android-${SDK_VER}"
             echo "Linked platforms/android-${SDK_VER}.0 -> android-${SDK_VER}"
           fi
 
           if [ "$INSTALLED_PLATFORM" -eq 0 ]; then
-            echo "Warning: exact platform android-${SDK_VER} not found, attempting latest available fallback."
+            echo "Warning: exact platform android-${SDK_VER} not found, attempting fallback."
             sdkmanager --install "platforms;android-36" || sdkmanager --install "platforms;android-35" || true
           fi
 
-          # Pick latest available build-tools without failing on pipefail
           set +o pipefail
           BT_PKG="$(sdkmanager --list 2>/dev/null | grep -oE 'build-tools;[0-9]+\.[0-9]+\.[0-9]+' | sort -V | tail -n1 || true)"
           set -o pipefail
@@ -177,11 +171,6 @@ jobs:
           else
             sdkmanager --install "build-tools;35.0.0" || true
           fi
-
-          echo "Installed platforms:"
-          ls -1 "${SDK_DIR}/platforms" || true
-          echo "Installed build-tools:"
-          ls -1 "${SDK_DIR}/build-tools" || true
 
       - name: Prepare CI signing helper & configuration (Mr TK)
         id: signing
@@ -196,7 +185,6 @@ jobs:
           CI_SIGN_DIR="${RUNNER_TEMP}/ci-signing"
           mkdir -p "$CI_SIGN_DIR"
 
-          # Create self-contained helper in RUNNER_TEMP so missing scripts/ never breaks CI
           cat <<'HELPER_EOF' > "${CI_SIGN_DIR}/sign-helper.sh"
           #!/usr/bin/env bash
           set -euo pipefail
@@ -263,25 +251,29 @@ jobs:
           HELPER_EOF
           chmod +x "${CI_SIGN_DIR}/sign-helper.sh"
 
-          # Also ensure unsigned Gradle init script exists in RUNNER_TEMP
+          # Generate Gradle unsigned init script (uses AGP finalizeDsl)
           if [ -f "scripts/unsigned-init.gradle.kts" ]; then
             cp "scripts/unsigned-init.gradle.kts" "${CI_SIGN_DIR}/unsigned-init.gradle.kts"
           else
             cat <<'INIT_EOF' > "${CI_SIGN_DIR}/unsigned-init.gradle.kts"
-          gradle.projectsEvaluated {
-              allprojects {
-                  plugins.withId("com.android.application") {
-                      val ext = extensions.findByName("android") ?: return@withId
-                      try {
-                          val bts = ext.javaClass.getMethod("getBuildTypes").invoke(ext) as? Iterable<*> ?: return@withId
-                          for (bt in bts) {
-                              if (bt == null) continue
-                              if (bt.javaClass.getMethod("getName").invoke(bt) == "release") {
-                                  bt.javaClass.methods.firstOrNull { it.name == "setSigningConfig" && it.parameterCount == 1 }?.invoke(bt, null)
+          import org.gradle.api.Action
+          gradle.beforeProject { proj ->
+              proj.pluginManager.withPlugin("com.android.application") {
+                  val components = proj.extensions.findByName("androidComponents") ?: return@withPlugin
+                  try {
+                      val method = components.javaClass.getMethod("finalizeDsl", Action::class.java)
+                      method.invoke(components, Action<Any> { dsl ->
+                          try {
+                              val bts = dsl.javaClass.getMethod("getBuildTypes").invoke(dsl) as? Iterable<*> ?: return@Action
+                              for (bt in bts) {
+                                  if (bt == null) continue
+                                  if (bt.javaClass.getMethod("getName").invoke(bt) == "release") {
+                                      bt.javaClass.methods.firstOrNull { it.name == "setSigningConfig" && it.parameterCount == 1 }?.invoke(bt, null)
+                                  }
                               }
-                          }
-                      } catch (_: Exception) {}
-                  }
+                          } catch (_: Exception) {}
+                      })
+                  } catch (_: Exception) {}
               }
           }
           INIT_EOF
@@ -289,6 +281,14 @@ jobs:
 
           # Ensure debug.keystore exists for debug builds (never committed to repo)
           "${CI_SIGN_DIR}/sign-helper.sh" init-debug "${GITHUB_WORKSPACE}/debug.keystore"
+
+          # Always create an ephemeral 'upload' keystore strictly so Gradle's
+          # existing app/build.gradle.kts release signingConfig input check passes
+          # without modifying app/build.gradle.kts.
+          "${CI_SIGN_DIR}/sign-helper.sh" init-temp-release \
+            "${CI_SIGN_DIR}/gradle-upload.p12" \
+            "upload" \
+            "${CI_SIGN_DIR}/gradle-upload.pass"
 
           if [ -n "${SECRET_KS_B64:-}" ] && [ -n "${SECRET_STORE_PASS:-}" ]; then
             echo "Using personal release keystore from GitHub Secrets."
@@ -350,9 +350,16 @@ jobs:
           STORE_PASS_FILE="${RUNNER_TEMP}/ci-signing/store.pass"
           KEY_PASS_FILE="${RUNNER_TEMP}/ci-signing/key.pass"
 
+          # Supply ephemeral 'upload' keystore via env vars so Gradle's packageRelease
+          # task succeeds cleanly, then re-sign explicitly with V1+V2+V3 via apksigner.
+          UPLOAD_PASS="$(cat "${RUNNER_TEMP}/ci-signing/gradle-upload.pass")"
+          export KEYSTORE_PATH="${RUNNER_TEMP}/ci-signing/gradle-upload.p12"
+          export STORE_PASSWORD="${UPLOAD_PASS}"
+          export KEY_PASSWORD="${UPLOAD_PASS}"
+
           for mod in ${{ steps.detect.outputs.modules }}; do
-            echo "=== Building unsigned base :${mod}:assembleRelease ==="
-            ./gradlew -I "${RUNNER_TEMP}/ci-signing/unsigned-init.gradle.kts" ":${mod}:assembleRelease" --stacktrace --no-daemon
+            echo "=== Building :${mod}:assembleRelease ==="
+            ./gradlew ":${mod}:assembleRelease" --stacktrace --no-daemon
           done
 
           FOUND=0
@@ -435,7 +442,7 @@ jobs:
           fi
 
       - name: Upload Debug APK Artifact
-        if: ${{ (inputs.build_type == '' || inputs.build_type == 'both' || inputs.build_type == 'debug') && hashFiles('ci-artifacts/debug/*.apk') != '' }}
+        if: ${{ !cancelled() && (inputs.build_type == '' || inputs.build_type == 'both' || inputs.build_type == 'debug') && hashFiles('ci-artifacts/debug/*.apk') != '' }}
         uses: actions/upload-artifact@v6
         with:
           name: N-Protect-Debug-v${{ steps.detect.outputs.version_name }}-b${{ steps.detect.outputs.version_code }}
@@ -447,7 +454,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload Release APK Artifact
-        if: ${{ (inputs.build_type == '' || inputs.build_type == 'both' || inputs.build_type == 'release') && hashFiles('ci-artifacts/release/*.apk') != '' }}
+        if: ${{ !cancelled() && (inputs.build_type == '' || inputs.build_type == 'both' || inputs.build_type == 'release') && hashFiles('ci-artifacts/release/*.apk') != '' }}
         uses: actions/upload-artifact@v6
         with:
           name: N-Protect-Release-v${{ steps.detect.outputs.version_name }}-b${{ steps.detect.outputs.version_code }}-${{ steps.signing.outputs.mode }}
@@ -459,7 +466,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload Unsigned APK Artifact
-        if: ${{ inputs.build_type == 'unsigned' && hashFiles('ci-artifacts/unsigned/*.apk') != '' }}
+        if: ${{ !cancelled() && inputs.build_type == 'unsigned' && hashFiles('ci-artifacts/unsigned/*.apk') != '' }}
         uses: actions/upload-artifact@v6
         with:
           name: N-Protect-Unsigned-v${{ steps.detect.outputs.version_name }}-b${{ steps.detect.outputs.version_code }}
