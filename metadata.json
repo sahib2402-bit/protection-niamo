@@ -1,0 +1,6 @@
+{
+  "name": "N Ultimate Protection Maker",
+  "description": "Offline Android APK analysis, integrity hardening, signing, verification, and export suite.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

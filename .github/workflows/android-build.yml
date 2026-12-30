@@ -1,0 +1,326 @@
+# ==============================================================================
+# Universal Android Auto Build System — Owner: Mr TK
+# Triggers on push to main/master and manual workflow_dispatch.
+# Automatically detects Android app modules, installs matching SDK/JDK, builds
+# Debug, Release, and optional Unsigned APKs, signs temporary CI builds with
+# V1 + V2 + V3 (CN=Mr TK, alias mr-tk-auto-build), verifies signatures, and
+# uploads downloadable APK artifacts.
+# ==============================================================================
+name: Android Auto Build (Mr TK)
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: "Select build output type"
+        required: false
+        default: "both"
+        type: choice
+        options:
+          - both
+          - debug
+          - release
+          - unsigned
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-android:
+    name: Build & Verify Android APKs
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle & restore cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Make scripts & Gradle Wrapper executable
+        run: |
+          if [ -f "./gradlew" ]; then chmod +x ./gradlew; fi
+          if [ -d "./scripts" ]; then chmod +x ./scripts/*.sh || true; fi
+
+      - name: Detect Android application modules, compileSdk & versions
+        id: detect
+        shell: bash
+        run: |
+          set -euo pipefail
+          MODULES=""
+          MAX_SDK="35"
+          PRIMARY_VERSION="1.0"
+          PRIMARY_CODE="1"
+
+          while IFS= read -r build_file; do
+            if grep -qE "com\.android\.application|android\.application" "$build_file"; then
+              mod_dir="$(dirname "$build_file")"
+              mod_name="$(echo "${mod_dir#./}" | tr '/' ':')"
+              if [ -n "$mod_name" ] && [ "$mod_name" != "." ]; then
+                MODULES="${MODULES} ${mod_name}"
+              fi
+
+              # Detect compileSdk (supports compileSdk = 36, compileSdk 36, release(37))
+              sdk_num="$(grep -oE "compileSdk[[:space:]]*=?[[:space:]]*[0-9]+|release\([0-9]+\)" "$build_file" | grep -oE "[0-9]+" | sort -nr | head -n1 || true)"
+              if [ -n "$sdk_num" ] && [ "$sdk_num" -gt "$MAX_SDK" ]; then
+                MAX_SDK="$sdk_num"
+              fi
+
+              # Detect versionName / versionCode from first detected app module
+              if [ "$PRIMARY_VERSION" = "1.0" ]; then
+                vn="$(grep -oE 'versionName[[:space:]]*=?[[:space:]]*"[^"]+"' "$build_file" | head -n1 | sed -E 's/.*"([^"]+)".*/\1/' || true)"
+                if [ -n "$vn" ]; then PRIMARY_VERSION="$vn"; fi
+              fi
+              if [ "$PRIMARY_CODE" = "1" ]; then
+                vc="$(grep -oE 'versionCode[[:space:]]*=?[[:space:]]*[0-9]+' "$build_file" | head -n1 | grep -oE '[0-9]+' || true)"
+                if [ -n "$vc" ]; then PRIMARY_CODE="$vc"; fi
+              fi
+            fi
+          done < <(find . -maxdepth 3 \( -name "build.gradle" -o -name "build.gradle.kts" \) ! -path "./build/*" ! -path "./.gradle/*" | sort)
+
+          MODULES="$(echo "$MODULES" | xargs)"
+          if [ -z "$MODULES" ]; then
+            echo "ERROR: No Android application module detected." >&2
+            exit 1
+          fi
+
+          echo "Detected Android modules: $MODULES"
+          echo "Detected highest compileSdk: $MAX_SDK"
+          echo "Detected version: ${PRIMARY_VERSION} (code ${PRIMARY_CODE})"
+
+          echo "modules=${MODULES}" >> "$GITHUB_OUTPUT"
+          echo "compile_sdk=${MAX_SDK}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${PRIMARY_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${PRIMARY_CODE}" >> "$GITHUB_OUTPUT"
+
+      - name: Install required Android SDK platform & build-tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_VER="${{ steps.detect.outputs.compile_sdk }}"
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platform-tools" "platforms;android-${SDK_VER}" || sdkmanager "platform-tools" "platforms;android-36" || sdkmanager "platform-tools" "platforms;android-35"
+          BT_PKG="$(sdkmanager --list | grep -oE 'build-tools;[0-9]+\.[0-9]+\.[0-9]+' | sort -V | tail -n1 || echo 'build-tools;35.0.0')"
+          sdkmanager "$BT_PKG" || true
+
+      - name: Check signing configuration (GitHub Secrets vs Mr TK auto-build key)
+        id: signing
+        shell: bash
+        env:
+          SECRET_KS_B64: ${{ secrets.KEYSTORE_BASE64 }}
+          SECRET_STORE_PASS: ${{ secrets.STORE_PASSWORD }}
+          SECRET_KEY_PASS: ${{ secrets.KEY_PASSWORD }}
+          SECRET_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          CI_SIGN_DIR="${RUNNER_TEMP}/ci-signing"
+          mkdir -p "$CI_SIGN_DIR"
+
+          # Ensure debug.keystore exists for debug builds (never committed to repo)
+          ./scripts/ci-auto-sign.sh init-debug "${GITHUB_WORKSPACE}/debug.keystore"
+
+          if [ -n "${SECRET_KS_B64:-}" ] && [ -n "${SECRET_STORE_PASS:-}" ]; then
+            echo "Using personal release keystore from GitHub Secrets."
+            echo "${SECRET_KS_B64}" | base64 -d > "${CI_SIGN_DIR}/personal-release.jks"
+            chmod 600 "${CI_SIGN_DIR}/personal-release.jks"
+            printf '%s' "${SECRET_STORE_PASS}" > "${CI_SIGN_DIR}/store.pass"
+            printf '%s' "${SECRET_KEY_PASS:-$SECRET_STORE_PASS}" > "${CI_SIGN_DIR}/key.pass"
+            chmod 600 "${CI_SIGN_DIR}/store.pass" "${CI_SIGN_DIR}/key.pass"
+            echo "mode=personal" >> "$GITHUB_OUTPUT"
+            echo "ks_path=${CI_SIGN_DIR}/personal-release.jks" >> "$GITHUB_OUTPUT"
+            echo "ks_alias=${SECRET_KEY_ALIAS:-upload}" >> "$GITHUB_OUTPUT"
+          else
+            echo "No personal GitHub signing secrets configured."
+            echo "Generating temporary ephemeral CI release keystore (CN=Mr TK, alias=mr-tk-auto-build)."
+            ./scripts/ci-auto-sign.sh init-temp-release \
+              "${CI_SIGN_DIR}/mr-tk-auto-build.p12" \
+              "mr-tk-auto-build" \
+              "${CI_SIGN_DIR}/store.pass"
+            cp "${CI_SIGN_DIR}/store.pass" "${CI_SIGN_DIR}/key.pass"
+            chmod 600 "${CI_SIGN_DIR}/key.pass"
+            echo "mode=temp-ci" >> "$GITHUB_OUTPUT"
+            echo "ks_path=${CI_SIGN_DIR}/mr-tk-auto-build.p12" >> "$GITHUB_OUTPUT"
+            echo "ks_alias=mr-tk-auto-build" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build Debug APKs
+        if: ${{ inputs.build_type == '' || inputs.build_type == 'both' || inputs.build_type == 'debug' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ci-artifacts/debug
+          for mod in ${{ steps.detect.outputs.modules }}; do
+            echo "=== Building :${mod}:assembleDebug ==="
+            ./gradlew ":${mod}:assembleDebug" --stacktrace --no-daemon
+          done
+
+          FOUND=0
+          while IFS= read -r apk; do
+            FOUND=1
+            echo "Found Debug APK: $apk"
+            ./scripts/ci-auto-sign.sh verify "$apk"
+            cp "$apk" "ci-artifacts/debug/"
+          done < <(find . -path "*/build/outputs/apk/*debug*/*.apk" -type f ! -path "./ci-artifacts/*" | sort)
+
+          if [ "$FOUND" -eq 0 ]; then
+            echo "ERROR: No Debug APK was generated." >&2
+            exit 1
+          fi
+
+      - name: Build & Sign Release APKs (V1/V2/V3)
+        if: ${{ inputs.build_type == '' || inputs.build_type == 'both' || inputs.build_type == 'release' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ci-artifacts/release
+          KS_PATH="${{ steps.signing.outputs.ks_path }}"
+          KS_ALIAS="${{ steps.signing.outputs.ks_alias }}"
+          SIGN_MODE="${{ steps.signing.outputs.mode }}"
+          STORE_PASS_FILE="${RUNNER_TEMP}/ci-signing/store.pass"
+          KEY_PASS_FILE="${RUNNER_TEMP}/ci-signing/key.pass"
+
+          for mod in ${{ steps.detect.outputs.modules }}; do
+            echo "=== Building unsigned base :${mod}:assembleRelease ==="
+            ./gradlew -I scripts/unsigned-init.gradle.kts ":${mod}:assembleRelease" --stacktrace --no-daemon
+          done
+
+          FOUND=0
+          while IFS= read -r raw_apk; do
+            FOUND=1
+            base_name="$(basename "$raw_apk")"
+            clean_name="${base_name/-unsigned/}"
+            if [ "$SIGN_MODE" = "personal" ]; then
+              out_name="$clean_name"
+            else
+              out_name="${clean_name%.apk}-mr-tk-temp-signed.apk"
+            fi
+            echo "Signing $raw_apk -> ci-artifacts/release/${out_name} (V1+V2+V3)"
+            ./scripts/ci-auto-sign.sh sign-verify \
+              "$raw_apk" \
+              "ci-artifacts/release/${out_name}" \
+              "$KS_PATH" \
+              "$KS_ALIAS" \
+              "$STORE_PASS_FILE" \
+              "$KEY_PASS_FILE"
+          done < <(find . -path "*/build/outputs/apk/*release*/*.apk" -type f ! -path "./ci-artifacts/*" | sort)
+
+          if [ "$FOUND" -eq 0 ]; then
+            echo "ERROR: No Release APK was generated." >&2
+            exit 1
+          fi
+
+      - name: Build Unsigned Release APKs (for personal offline signing)
+        if: ${{ inputs.build_type == 'unsigned' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ci-artifacts/unsigned
+          for mod in ${{ steps.detect.outputs.modules }}; do
+            echo "=== Building unsigned :${mod}:assembleRelease ==="
+            ./gradlew -I scripts/unsigned-init.gradle.kts ":${mod}:assembleRelease" --stacktrace --no-daemon
+          done
+
+          FOUND=0
+          while IFS= read -r apk; do
+            FOUND=1
+            echo "Found Unsigned APK: $apk"
+            cp "$apk" "ci-artifacts/unsigned/"
+          done < <(find . -path "*/build/outputs/apk/*release*/*.apk" -type f ! -path "./ci-artifacts/*" | sort)
+
+          if [ "$FOUND" -eq 0 ]; then
+            echo "ERROR: No Unsigned APK was generated." >&2
+            exit 1
+          fi
+
+      - name: Generate SHA-256 Checksums & Build Metadata
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -d ci-artifacts ]; then
+            (
+              cd ci-artifacts
+              find . -name "*.apk" -type f | sort | xargs -r sha256sum > SHA256SUMS.txt
+            )
+            cat <<EOF > ci-artifacts/BUILD_INFO.txt
+          Project        : N Ultimate Protection Maker
+          Owner Identity : Mr TK
+          Modules        : ${{ steps.detect.outputs.modules }}
+          Version        : ${{ steps.detect.outputs.version_name }} (versionCode=${{ steps.detect.outputs.version_code }})
+          Signing Mode   : ${{ steps.signing.outputs.mode }}
+          Key Alias      : ${{ steps.signing.outputs.ks_alias }}
+          Sig Schemes    : V1 (JAR) + V2 + V3
+          Commit SHA     : ${{ github.sha }}
+          Built At (UTC) : $(date -u +"%Y-%m-%d %H:%M:%S UTC")
+
+          IMPORTANT:
+          If Signing Mode is 'temp-ci', the APK was signed with an ephemeral
+          30-day CI keystore (CN=Mr TK, alias=mr-tk-auto-build) purely so it
+          can be installed and tested immediately. It is NOT your permanent
+          personal release identity and cannot be updated in-place by an APK
+          signed with a different personal key.
+          EOF
+            cat ci-artifacts/BUILD_INFO.txt
+          fi
+
+      - name: Upload Debug APK Artifact
+        if: ${{ (inputs.build_type == '' || inputs.build_type == 'both' || inputs.build_type == 'debug') && hashFiles('ci-artifacts/debug/*.apk') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: N-Protect-Debug-v${{ steps.detect.outputs.version_name }}-b${{ steps.detect.outputs.version_code }}
+          path: |
+            ci-artifacts/debug/*.apk
+            ci-artifacts/SHA256SUMS.txt
+            ci-artifacts/BUILD_INFO.txt
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Upload Release APK Artifact
+        if: ${{ (inputs.build_type == '' || inputs.build_type == 'both' || inputs.build_type == 'release') && hashFiles('ci-artifacts/release/*.apk') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: N-Protect-Release-v${{ steps.detect.outputs.version_name }}-b${{ steps.detect.outputs.version_code }}-${{ steps.signing.outputs.mode }}
+          path: |
+            ci-artifacts/release/*.apk
+            ci-artifacts/SHA256SUMS.txt
+            ci-artifacts/BUILD_INFO.txt
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Upload Unsigned APK Artifact
+        if: ${{ inputs.build_type == 'unsigned' && hashFiles('ci-artifacts/unsigned/*.apk') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: N-Protect-Unsigned-v${{ steps.detect.outputs.version_name }}-b${{ steps.detect.outputs.version_code }}
+          path: |
+            ci-artifacts/unsigned/*.apk
+            ci-artifacts/SHA256SUMS.txt
+            ci-artifacts/BUILD_INFO.txt
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Securely clean temporary keystores & passwords
+        if: always()
+        shell: bash
+        run: |
+          rm -rf "${RUNNER_TEMP}/ci-signing"
+          rm -f "${GITHUB_WORKSPACE}/debug.keystore"
+          echo "Cleaned temporary CI signing credentials."

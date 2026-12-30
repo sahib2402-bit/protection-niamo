@@ -1,0 +1,53 @@
+# IDE & System files
+*.iml
+.gradle/
+.gradle
+.kotlin/
+.kotlin
+/.idea/caches
+/.idea/libraries
+/.idea/modules.xml
+/.idea/workspace.xml
+/.idea/navEditor.xml
+/.idea/assetWizardSettings.xml
+.DS_Store
+Thumbs.db
+
+# Local Build Outputs & Logs
+/build
+/captures
+.externalNativeBuild
+.cxx
+.android-preview/
+.build-outputs/
+ci-artifacts/
+*.log
+*.hprof
+
+# Environment & Local Secrets (NEVER commit secrets to GitHub)
+local.properties
+/local.properties
+.env
+.env.local
+google-services.json
+
+# Android Signing Keys & Private Credentials (NEVER commit private keys)
+debug.keystore
+debug.keystore.base64
+my-upload-key.jks
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.bks
+*.pk8
+*.pem
+*.key
+.ci-signing/
+keystore.properties
+signing.properties
+
+# Generated APK / AAB Binaries
+*.apk
+*.aab
+*.apks

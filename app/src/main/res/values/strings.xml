@@ -1,0 +1,37 @@
+<resources>
+    <string name="app_name">N Ultimate Protection Maker</string>
+    <string name="app_short_name">N Protect</string>
+    <string name="tagline_offline">Offline APK Analysis, Integrity &amp; Signing Suite</string>
+
+    <!-- Navigation -->
+    <string name="nav_home">Home</string>
+    <string name="nav_projects">Projects</string>
+    <string name="nav_protection">APK Protection</string>
+    <string name="nav_installed_apps">Installed Apps</string>
+    <string name="nav_history">Protection History</string>
+    <string name="nav_reports">Security Reports</string>
+    <string name="nav_settings">Settings</string>
+
+    <!-- Primary CTAs -->
+    <string name="action_select_apk">SELECT APK FILE</string>
+    <string name="action_installed_apps">INSTALLED APPS</string>
+    <string name="action_start_protection">START ENCRYPTION</string>
+    <string name="action_install_apk">INSTALL APK</string>
+    <string name="action_open_folder">OPEN FOLDER</string>
+    <string name="action_grant_folder">SELECT OUTPUT FOLDER</string>
+    <string name="action_retry">Retry</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_share_report">Share Report</string>
+    <string name="action_copy_report">Copy Report</string>
+    <string name="action_delete">Delete</string>
+
+    <!-- Status / Messages -->
+    <string name="status_offline_ready">OFFLINE ENGINE READY</string>
+    <string name="status_protection_completed">PROTECTION COMPLETED</string>
+    <string name="error_invalid_apk">The selected file is not a valid APK archive or is corrupted.</string>
+    <string name="error_permission_denied">Storage access permission was denied or revoked.</string>
+    <string name="error_no_app_selected">Select an APK file or installed app first to analyze and protect.</string>
+    <string name="disclaimer_authorized_use">Use only on APKs you own or are authorized to inspect and re-sign.</string>
+    <string name="disclaimer_resign_identity">Re-signing with a different certificate changes app identity and is not update-compatible with the original installation.</string>
+    <string name="disclaimer_dex_runtime">Android Runtime requires executable DEX code to remain accessible. This engine applies real integrity verification, string audits, page-aligned packaging, and cryptographic signing rather than destructive bytecode encryption.</string>
+</resources>
